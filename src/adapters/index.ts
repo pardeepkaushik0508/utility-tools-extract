@@ -1,4 +1,7 @@
+import { gssc } from './gssc.ts';
 import { hssc } from './hssc.ts';
+import { mcc } from './mcc.ts';
+import { nsp } from './nsp.ts';
 import { sarkariresultComCm } from './sarkariresult-com-cm.ts';
 import type { SourceAdapter } from './types.ts';
 import { upsc } from './upsc.ts';
@@ -7,5 +10,8 @@ import { upsc } from './upsc.ts';
 export const ADAPTERS: Readonly<Record<string, SourceAdapter>> = {
   upsc,
   hssc,
+  gssc,
+  mcc,
+  nsp,
   'sarkariresult-com-cm': sarkariresultComCm,
 };

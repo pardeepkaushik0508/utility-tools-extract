@@ -196,12 +196,14 @@ export function addLink(
   }
 }
 
-/** Sets number and year only when the text names exactly one "NN/YYYY" or "NN - YYYY" number. */
+/** Sets number and year only when the text names exactly one "NN/YYYY", "NN - YYYY" or "NN of Year YYYY" number. */
 export function setAdvertisementNumber(record: Notification, raw: string): void {
   const found = new Set(
-    [...raw.matchAll(/(?<![\d/-])(\d{1,3})\s*[-/]\s*(20\d{2})(?![\d/-])/g)].map(
-      (m) => `${m[1]!.padStart(2, '0')}/${m[2]}`,
-    ),
+    [
+      ...raw.matchAll(
+        /(?<![\d/-])(\d{1,3})(?:\s*[-/]\s*|\s+of\s+(?:year\s+)?)(20\d{2})(?![\d/-])/gi,
+      ),
+    ].map((m) => `${m[1]!.padStart(2, '0')}/${m[2]}`),
   );
   if (found.size === 0) return;
   addEvidence(record, 'advertisementNumber', raw);

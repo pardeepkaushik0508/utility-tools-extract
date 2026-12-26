@@ -1,0 +1,34 @@
+# yaml-language-server: $schema=https://render.com/schema/render.yaml.json
+services:
+  - type: web
+    name: utilitytools-data-extract
+    runtime: node
+    # Paid. The free plan has no disk and sleeps: the request budget and queue would be lost.
+    plan: starter
+    disk:
+      name: state
+      mountPath: /var/data
+      sizeGB: 1
+    branch: main
+    buildCommand: npm ci --include=dev && npm run build && npm prune --omit=dev
+    startCommand: node dist/server.js
+    healthCheckPath: /health
+    autoDeployTrigger: checksPass
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TRUST_PROXY_HOPS
+        value: 1
+      - key: STATE_FILE
+        value: /var/data/state.db
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: LOG_LEVEL
+        value: info
+      - key: ENABLE_OFFICIAL_SOURCES
+        value: 'false'
+      - key: ENABLE_SECONDARY_SOURCES
+        value: 'false'
+      # Prompted for in the dashboard; never stored in this file.
+      - key: API_KEY
+        sync: false

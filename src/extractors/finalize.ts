@@ -1,0 +1,183 @@
+import { notificationSchema, type Notification } from '../validators/notification.schema.ts';
+import type { Category } from '../config/constants.ts';
+import { addConflict, addWarning, sha256 } from './record.ts';
+
+/** Listings that legitimately mix every kind of notice, so a specific title is not a contradiction. */
+const MIXED: readonly Category[] = ['notifications', 'job_updates', 'exam_notifications'];
+const EXPIRING: readonly Category[] = [
+  'latest_jobs',
+  'recruitment',
+  'exam_notifications',
+  'admissions',
+  'corrections',
+  'scholarships',
+];
+/** Warnings that make a record unsafe to use without a person looking at it. */
+const REVIEW_CODES = new Set([
+  'CATEGORY_MISMATCH',
+  'CHRONOLOGY',
+  'CATEGORY_UNCONFIRMED',
+  'AMBIGUOUS_LABEL',
+  'DATE_UNPARSED',
+  'AI_EXTRACTED',
+]);
+
+export const todayInIndia = (now: number) =>
+  new Date(now + 5.5 * 3600_000).toISOString().slice(0, 10);
+
+function checkDates(r: Notification): void {
+  const d = r.importantDates;
+  for (const [field, value] of Object.entries(d)) {
+    if (value && !value.date) {
+      addWarning(
+        r,
+        'DATE_UNPARSED',
+        `importantDates.${field}`,
+        'The published text is not one clear date; see raw.',
+      );
+    } else if (value?.tentative) {
+      addWarning(
+        r,
+        'DATE_TENTATIVE',
+        `importantDates.${field}`,
+        'The source marks this date as tentative.',
+      );
+    }
+  }
+  const order = [
+    ['applicationStart', 'applicationEnd'],
+    ['applicationStart', 'feeDeadline'],
+    ['correctionStart', 'correctionEnd'],
+    ['applicationEnd', 'examDate'],
+    ['admitCardDate', 'examDate'],
+    ['examDate', 'answerKeyDate'],
+    ['examDate', 'resultDate'],
+  ] as const;
+  for (const [before, after] of order) {
+    const a = d[before]?.date;
+    const b = d[after]?.endDate ?? d[after]?.date;
+    if (a && b && a > b) {
+      addWarning(
+        r,
+        'CHRONOLOGY',
+        `importantDates.${before}`,
+        `${before} ${a} is later than ${after} ${b}.`,
+      );
+    }
+  }
+}
+
+function checkVacancies(r: Notification): void {
+  const totals = r.vacancies.map((v) => v.total);
+  if (totals.length && totals.every((t) => t !== null)) {
+    const sum = totals.reduce((a, b) => a + b, 0);
+    if (r.totalVacancies !== null && sum !== r.totalVacancies) {
+      addConflict(r, 'totalVacancies', [
+        `Stated total: ${r.totalVacancies}`,
+        `Post-wise sum: ${sum}`,
+      ]);
+      r.totalVacancies = null;
+    }
+  }
+  for (const v of r.vacancies) {
+    const parts = [v.general, v.obc, v.ews, v.sc, v.st];
+    if (v.total === null || parts.some((p) => p === null)) continue;
+    const sum = [...parts, ...v.other.map((o) => o.count)].reduce<number>(
+      (a, b) => a + (b ?? 0),
+      0,
+    );
+    if (sum !== v.total) {
+      addConflict(r, 'vacancies', [
+        `${v.post} total: ${v.total}`,
+        `${v.post} category sum: ${sum}`,
+      ]);
+    }
+  }
+}
+
+function missingFields(r: Notification): string[] {
+  const missing: string[] = [];
+  const visit = (value: unknown, path: string) => {
+    if (value === null || (Array.isArray(value) && value.length === 0)) missing.push(path);
+  };
+  const { importantDates, applicationFees, ageLimit, importantLinks } = r;
+  for (const key of [
+    'description',
+    'organization',
+    'department',
+    'examinationName',
+    'recruitmentName',
+    'advertisementNumber',
+    'state',
+    'country',
+    'recruitmentYear',
+    'totalVacancies',
+    'qualification',
+    'vacancies',
+    'selectionProcess',
+    'salary',
+    'payLevel',
+    'jobLocation',
+    'requiredDocuments',
+  ] as const) {
+    visit(r[key], key);
+  }
+  for (const [name, group] of Object.entries({
+    importantDates,
+    applicationFees,
+    ageLimit,
+    importantLinks,
+  })) {
+    for (const [key, value] of Object.entries(group)) {
+      if (!['other', 'exemptions', 'criteria'].includes(key)) visit(value, `${name}.${key}`);
+    }
+  }
+  return missing;
+}
+
+/** Facts only: retrieval time and derived status must not make an unchanged record look updated. */
+function fingerprintOf(r: Notification): string {
+  const { extraction, verification, source, listingFingerprint, fingerprint, ...facts } = r;
+  void [extraction, listingFingerprint, fingerprint];
+  return sha256(JSON.stringify([facts, source.url, source.publishedAt, verification.conflicts]));
+}
+
+/** Validates a record and derives status and fingerprints. Returns null if it breaks the schema. */
+export function finalize(
+  input: Notification,
+  fetchedAt: number,
+  now = Date.now(),
+): Notification | null {
+  const r = structuredClone(input);
+  r.source.fetchedAt = new Date(fetchedAt).toISOString();
+  if (r.detectedCategory && r.detectedCategory !== r.category && !MIXED.includes(r.category)) {
+    addWarning(
+      r,
+      'CATEGORY_MISMATCH',
+      'category',
+      `Listed under ${r.category}, but the title reads as ${r.detectedCategory}.`,
+    );
+  }
+  checkDates(r);
+  checkVacancies(r);
+  r.extraction.missingFields = missingFields(r);
+
+  const end = r.importantDates.applicationEnd;
+  const { warnings, conflicts } = r.verification;
+  if (conflicts.length || warnings.some((w) => REVIEW_CODES.has(w.code))) {
+    r.verification.status = 'NEEDS_REVIEW';
+  } else if (
+    EXPIRING.includes(r.category) &&
+    end?.date &&
+    (end.endDate ?? end.date) < todayInIndia(now)
+  ) {
+    r.verification.status = 'EXPIRED';
+  } else {
+    r.verification.status = r.extraction.level === 'DETAIL' ? 'PENDING_VERIFICATION' : 'DISCOVERED';
+  }
+
+  r.fingerprint = fingerprintOf(r);
+  if (r.extraction.level === 'LISTING') r.listingFingerprint = r.fingerprint;
+  const result = notificationSchema.safeParse(r);
+  return result.success ? result.data : null;
+}

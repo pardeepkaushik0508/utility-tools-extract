@@ -366,10 +366,7 @@ describe('environment', () => {
     ['PORT', { API_KEY: key, PORT: 'abc' }],
     ['MAX_RECORDS_PER_REQUEST', { API_KEY: key, MAX_RECORDS_PER_REQUEST: '1000' }],
     ['ENABLE_OFFICIAL_SOURCES', { API_KEY: key, ENABLE_OFFICIAL_SOURCES: 'yes' }],
-    [
-      'PERMISSION_CONFIRMED_SOURCES',
-      { API_KEY: key, PERMISSION_CONFIRMED_SOURCES: 'sarkariresult-com' },
-    ],
+    ['PERMISSION_CONFIRMED_SOURCES', { API_KEY: key, PERMISSION_CONFIRMED_SOURCES: 'ssc' }],
   ])('refuses a bad %s without printing it', (name, raw) => {
     let message = '';
     try {

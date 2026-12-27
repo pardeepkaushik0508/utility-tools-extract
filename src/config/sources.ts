@@ -156,12 +156,24 @@ export const SOURCES: readonly SourceConfig[] = [
     name: 'SarkariResult.com',
     type: 'secondary',
     hostname: 'www.sarkariresult.com',
-    allowedPaths: [],
-    listings: {},
-    permission: 'DENIED',
-    permissionNote: 'Answered HTTP 403 in earlier tests. Not contacted; needs authorised access.',
+    // Section pages, and articles, which are always two levels deep.
+    allowedPaths: [
+      /^\/(?:latestjob|result|admitcard|answerkey|admission|syllabus)\/$/,
+      /^\/[a-z0-9-]+\/[a-z0-9-]+\/$/,
+    ],
+    listings: {
+      latest_jobs: '/latestjob/',
+      results: '/result/',
+      admit_cards: '/admitcard/',
+      answer_keys: '/answerkey/',
+      admissions: '/admission/',
+      syllabus: '/syllabus/',
+    },
+    permission: 'REQUIRES_PERMISSION',
+    permissionNote:
+      'Private aggregator. robots.txt does not disallow crawling, but no reuse licence was found. Has answered HTTP 403 to server networks.',
     reviewedAt: '2026-12-27',
-    minIntervalMs: 0,
+    minIntervalMs: 3000,
     issuer: null,
   },
   {

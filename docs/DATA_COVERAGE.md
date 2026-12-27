@@ -4,13 +4,13 @@
 
 | Category | Usable now | After permission | State |
 |---|---|---|---|
-| `latest_jobs`, `results` | Goa SSC | UPSC, HSSC, SarkariResult.com.cm | Working |
+| `latest_jobs`, `results` | Goa SSC | UPSC, HSSC, SarkariResult.com.cm, SarkariResult.com | Working |
 | `notifications` | Goa SSC | HSSC | Working |
-| `syllabus` | Goa SSC | SarkariResult.com.cm | Working |
+| `syllabus` | Goa SSC | SarkariResult.com.cm, SarkariResult.com | Working |
 | `recruitment`, `exam_dates`, `corrections`, `merit_lists`, `document_verification`, `job_updates` | Goa SSC | — | Working |
-| `answer_keys` | — | UPSC, SarkariResult.com.cm | BLOCKED: permission |
+| `answer_keys` | — | UPSC, SarkariResult.com.cm, SarkariResult.com | BLOCKED: permission |
 | `exam_notifications` | — | UPSC | BLOCKED: permission |
-| `admit_cards`, `admissions` | — | SarkariResult.com.cm | BLOCKED: permission |
+| `admit_cards`, `admissions` | — | SarkariResult.com.cm, SarkariResult.com | BLOCKED: permission |
 | `counselling` | — | MCC | BLOCKED: permission |
 | `scholarships` | — | NSP | BLOCKED: permission |
 | `government_schemes` | — | — | Not covered: no usable source |

@@ -33,7 +33,7 @@ describe('read endpoints', () => {
       mcc: 'PENDING_REVIEW',
       nsp: 'PENDING_REVIEW',
       'sarkariresult-com-cm': 'PENDING_REVIEW',
-      'sarkariresult-com': 'ACCESS_DENIED',
+      'sarkariresult-com': 'PENDING_REVIEW',
       ssc: 'PENDING_REVIEW',
       nta: 'PENDING_REVIEW',
     });

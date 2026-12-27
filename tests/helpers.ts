@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import pg from 'pg';
 import request from 'supertest';
-import { inject } from 'vitest';
+import { afterAll, inject } from 'vitest';
 import { MockAgent } from 'undici';
 import { createApp } from '../src/app.ts';
 import { loadEnv } from '../src/config/env.ts';
@@ -42,8 +42,13 @@ export async function emptyDatabase(url: string): Promise<Database> {
   await admin.end();
   return createPool(url, silent);
 }
+// Windows cannot delete the SQLite files while they are open.
+const opened: Database[] = [];
+afterAll(() => Promise.allSettled(opened.map((pool) => pool.end())));
+
 async function prepare(url: string): Promise<Database> {
   const pool = await emptyDatabase(url);
+  opened.push(pool);
   await migrate(pool);
   return pool;
 }

@@ -130,7 +130,7 @@ All are valid identifiers, but only some have a source today; `GET /categories` 
 | `gssc` | latest_jobs, recruitment, results, notifications, syllabus, corrections, merit_lists, exam_dates, document_verification, job_updates |
 | `mcc` | counselling |
 | `nsp` | scholarships |
-| `sarkariresult-com-cm` | latest_jobs, results, admit_cards, answer_keys, admissions, syllabus (all with details) |
+| `sarkariresult-com-cm`, `sarkariresult-com` | latest_jobs, results, admit_cards, answer_keys, admissions, syllabus (all with details) |
 
 ## Record
 

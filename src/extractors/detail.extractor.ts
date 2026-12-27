@@ -174,10 +174,12 @@ const LINK_LABELS: [LinkField, RegExp][] = [
   ['officialWebsite', /official website/],
   ['login', /\blogin\b/],
 ];
+export const ISSUER_WORDS =
+  /\b(?:commission|board|bank|court|university|corporation|limited|ministry|department|agency|institute|authority)\b/i;
 const PROMOTION =
-  /(?:^|\.)(?:whatsapp\.com|t\.me|telegram\.(?:me|org)|play\.google\.com|apps\.apple\.com|facebook\.com|instagram\.com|youtube\.com|x\.com|twitter\.com)$/;
+  /(?:^|\.)(?:whatsapp\.com|t\.me|telegram\.(?:me|org)|play\.google\.com|apps\.apple\.com|facebook\.com|instagram\.com|youtube\.com|youtu\.be|itunes\.apple\.com|x\.com|twitter\.com)$/;
 
-function applyLinkRow(
+export function applyLinkRow(
   record: Notification,
   label: string,
   hrefs: (string | undefined)[],
@@ -214,11 +216,7 @@ export function extractArticle($: CheerioAPI, rootSelector: string, record: Noti
       return url !== null && isOfficialUrl(url);
     });
   const issuer = intro ? clean($(intro).text()).replace(/[,.;:\s]+$/, '') : '';
-  if (
-    /\b(?:commission|board|bank|court|university|corporation|limited|ministry|department|agency|institute)\b/i.test(
-      issuer,
-    )
-  ) {
+  if (ISSUER_WORDS.test(issuer)) {
     record.organization = issuer;
     addEvidence(record, 'organization', issuer);
   }

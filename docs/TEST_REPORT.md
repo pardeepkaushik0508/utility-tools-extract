@@ -75,6 +75,7 @@ From the first phase, before the sources that need permission were locked.
 | UPSC | Live verified | 21 records: 2 advertisements, 9 examinations with details, 10 results; answer keys were genuinely empty. No failures. Repeat sync: 21 unchanged, from cache |
 | HSSC | Saved page only | Parsers were run on pages saved during the source review: 10 records from each of 3 listings. Not run through the service, because permission is needed |
 | SarkariResult.com.cm | Saved page only | Same: 6 listings and 1 article. Not run through the service |
+| SarkariResult.com | Saved page only | 27 December 2026: 6 listings (415 records) and 7 articles read from a home connection. Not run through the service, and not tried from Render |
 
 "Live verified" means the values were read as the page showed them. It does not mean anyone checked the facts against the official PDFs.
 

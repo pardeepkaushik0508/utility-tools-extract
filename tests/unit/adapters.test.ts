@@ -241,3 +241,105 @@ describe('secondary adapter', () => {
     }
   });
 });
+
+describe('SarkariResult.com adapter', () => {
+  const read = () =>
+    detail(
+      'sarkariresult-com',
+      'latest_jobs',
+      'sarkariresult-listing.html',
+      'sarkariresult-detail.html',
+    );
+
+  it('reads only the newest list, with the deadline apart from the title', () => {
+    const { drafts, skipped } = listing(
+      'sarkariresult-com',
+      'latest_jobs',
+      fixture('sarkariresult-listing.html'),
+    );
+    expect(drafts.map((d) => [d.record.title, d.detailUrl])).toEqual([
+      ['Fixture Clerk Online Form 2099', 'https://www.sarkariresult.com/2099/fixture-clerk-2099/'],
+      [
+        'Fixture Guard Edit / Correction Form 2099',
+        'https://www.sarkariresult.com/ssc/fixture-guard-2099/',
+      ],
+    ]);
+    expect(skipped).toBe(3);
+    expect(drafts[0]!.record.importantDates.applicationEnd?.date).toBe('2099-05-15');
+    // This date closes the correction window, not the application.
+    expect(drafts[1]!.record.importantDates.applicationEnd).toBeNull();
+  });
+
+  it('may request every page it lists', () => {
+    const source = SOURCES.find((s) => s.id === 'sarkariresult-com')!;
+    const allowed = (path: string) => source.allowedPaths.some((re) => re.test(path));
+    expect(Object.values(source.listings).every(allowed)).toBe(true);
+    expect(allowed('/2099/fixture-clerk-2099/')).toBe(true);
+    expect(allowed('/upload/copy.pdf')).toBe(false);
+  });
+
+  it('extracts labelled facts from the layout table', () => {
+    const r = read();
+    expect(r).toMatchObject({
+      organization: 'Fixture Selection Commission (FSC)',
+      advertisementNumber: '15/2099',
+      totalVacancies: 1170,
+      ageLimit: { minimum: 18, maximum: 27, calculationDate: { date: '2099-01-01' } },
+      importantDates: {
+        applicationStart: { date: '2099-04-24' },
+        applicationEnd: { date: '2099-05-15' },
+        feeDeadline: { date: '2099-05-16' },
+        correctionStart: { date: '2099-05-20' },
+        correctionEnd: { date: '2099-05-21' },
+        examDate: { date: '2099-09-09' },
+        admitCardDate: { date: null, raw: 'Before Exam' },
+        resultDate: { date: '2099-10-12' },
+      },
+      applicationFees: {
+        general: { amount: 100 },
+        sc: { amount: 0 },
+        other: [{ label: 'Late Fees', raw: '3000/-' }],
+      },
+    });
+    expect(r.verification.conflicts).toEqual([]);
+    expect(r.verification.evidenceAuthority).toBe('SECONDARY');
+  });
+
+  it('does not count posts twice when they are listed again by category', () => {
+    const r = read();
+    expect(r.vacancies).toMatchObject([
+      { post: 'Clerk Grade C', total: 1000, general: 500 },
+      { post: 'Clerk Grade D', total: 170, general: 100 },
+    ]);
+    expect(r.qualification).toHaveLength(2);
+  });
+
+  it("offers the issuer's links only, never the site's own copies or promotion", () => {
+    const { importantLinks } = read();
+    expect(importantLinks).toMatchObject({
+      notificationPdf: 'https://fixture.gov.in/n.pdf',
+      applyOnline: null,
+      result: null,
+      other: [{ label: 'Apply Online', url: 'https://fixture-portal.example/apply' }],
+    });
+    expect(importantLinks.other).toHaveLength(1);
+    expect(JSON.stringify(importantLinks)).not.toMatch(/sarkari|t\.me|youtu|prose/);
+  });
+
+  it('reports a changed layout instead of an empty result', () => {
+    expect(() => listing('sarkariresult-com', 'results', '<ul><li>x</li></ul>')).toThrow(
+      /structure changed/,
+    );
+    const { drafts } = listing(
+      'sarkariresult-com',
+      'latest_jobs',
+      fixture('sarkariresult-listing.html'),
+    );
+    expect(() =>
+      ADAPTERS['sarkariresult-com']!.parseDetail!(
+        parseMarkup('<article><p>x</p></article>'),
+        drafts[0]!.record,
+      ),
+    ).toThrow(/structure changed/);
+  });
+});

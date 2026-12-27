@@ -12,7 +12,7 @@ Reviewed 27 December 2026 with a handful of spaced requests per site. A page ans
 | `sarkariresult-com-cm` | Yes | `robots.txt` allows all. No reuse licence. Its disclaimer denies any official link and any guarantee of accuracy | Adapter ready; **permission required** |
 | `ssc` ssc.gov.in | Yes | No `robots.txt` | No adapter: the HTML is an empty application shell and no public API is documented |
 | `nta` nta.ac.in | Yes | No `robots.txt`; no policy found on the home page | No adapter: large (764 KB) page, policy unclear |
-| `sarkariresult-com` | Not contacted | Earlier tests: HTTP 403 | Blocked in code; cannot be enabled by configuration |
+| `sarkariresult-com` | From a home connection: yes. From a server: HTTP 403 in earlier tests | `robots.txt` names only Googlebot and disallows one error page; an RSS feed is advertised. No reuse licence found | Adapter ready; **permission required** |
 
 Only `gssc` was used for live tests. All others stay off until permission is recorded here.
 
@@ -28,6 +28,7 @@ No source yet: `government_schemes`. The myScheme portal allows reuse, but no li
 | UPSC | `ENABLE_OFFICIAL_SOURCES=true` and `PERMISSION_CONFIRMED_SOURCES=upsc` |
 | HSSC | `ENABLE_OFFICIAL_SOURCES=true` and `PERMISSION_CONFIRMED_SOURCES=hssc` (the same for `mcc`, `nsp`) |
 | SarkariResult.com.cm | `ENABLE_SECONDARY_SOURCES=true` and `PERMISSION_CONFIRMED_SOURCES=sarkariresult-com-cm` |
+| SarkariResult.com | `ENABLE_SECONDARY_SOURCES=true` and `PERMISSION_CONFIRMED_SOURCES=sarkariresult-com` |
 
 Add an id to `PERMISSION_CONFIRMED_SOURCES` only when you hold written permission. Separate several with commas.
 
@@ -54,3 +55,9 @@ Before enabling UPSC, read its website policies page in a browser and, if reuse 
 - Category pages mix types: 21 of 100 items on the results page had titles naming something else, mostly answer keys. They are flagged `CATEGORY_MISMATCH`.
 - One article checked stated 1,275 posts while its own table added up to 1,170. Such totals are returned as a conflict, not a number.
 - Treat it as a pointer to official notices, not as evidence.
+
+**SarkariResult.com**
+- Each section page holds a list of the 100 newest posts and thousands of older links. Only the newest list is read.
+- Entries that link to another site, or to nothing (`#`), are skipped and counted in `skippedRows`.
+- Many "Download" buttons lead to the site's own copies (`doc.sarkariresults.org.in`, `/upload/`). These are left out, so an official link may be missing where the page offers a copy.
+- It has refused server addresses with HTTP 403. The service then stops asking; the only remedy is to ask the site to allow the server.

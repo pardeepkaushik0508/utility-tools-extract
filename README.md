@@ -39,9 +39,8 @@ To try live extraction, set `ENABLE_OFFICIAL_SOURCES=true` in `.env`, restart, a
 | UPSC (`upsc`) | Implemented; **confirm permission first** |
 | HSSC (`hssc`) | Implemented; **needs written permission first** |
 | Medical Counselling Committee (`mcc`), National Scholarship Portal (`nsp`) | Implemented; **need permission first** |
-| SarkariResult.com.cm (`sarkariresult-com-cm`) | Implemented; **needs permission first** |
+| SarkariResult.com.cm (`sarkariresult-com-cm`), SarkariResult.com (`sarkariresult-com`) | Implemented; **need permission first** |
 | SSC, NTA | Registered only; no adapter |
-| SarkariResult.com | Blocked: it refused access |
 
 Reasons and evidence: [docs/SOURCE_REVIEW.md](docs/SOURCE_REVIEW.md).
 

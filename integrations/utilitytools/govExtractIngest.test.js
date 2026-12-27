@@ -14,6 +14,7 @@ const { mongoose } = require('../../server/db/connection');
 const GovPost = require('../../server/db/models/GovPost');
 const { createIngest } = require('../../server/services/govJobs/extractIngest.cjs');
 const store = require('../../server/services/govJobs/extractIngestStore.cjs');
+const GovSourceDoc = require('../../server/db/models/GovSourceDoc');
 
 const PATH = '/api/integrations/data-extract';
 const KEY = 'test-key';
@@ -43,11 +44,13 @@ let mongo;
 let server;
 let base;
 let revision = 1;
-async function send(rec, { id = randomUUID(), rev = (revision += 1) } = {}) {
-  const body = JSON.stringify({ schemaVersion: 1, deliveryId: id, revision: rev, record: rec });
+const send = (rec, { id = randomUUID(), rev = (revision += 1), detailUrl } = {}) => post(PATH, { schemaVersion: 1, deliveryId: id, revision: rev, detailUrl, record: rec });
+async function post(path, message, signedPath = path) {
+  const id = message.deliveryId;
+  const body = JSON.stringify(message);
   const timestamp = Math.floor(Date.now() / 1000);
-  const signature = createHmac('sha256', SECRET).update(['v1', timestamp, id, 'POST', PATH, hash(body)].join('\n')).digest('hex');
-  const res = await fetch(base + PATH, {
+  const signature = createHmac('sha256', SECRET).update(['v1', timestamp, id, 'POST', signedPath, hash(body)].join('\n')).digest('hex');
+  const res = await fetch(base + path, {
     method: 'POST', body,
     headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}`, 'idempotency-key': id, 'x-extract-timestamp': String(timestamp), 'x-extract-signature': `v1=${signature}` },
   });
@@ -278,4 +281,56 @@ test('accepting a date leaves the other dates as they were', async () => {
   await require('../../server/services/govJobs/aggregate').resolveException(String(_id), String(exception._id), 'accept');
   const { dates } = await only();
   assert.deepEqual([indiaDay(dates.applyEnd), indiaDay(dates.exam)], ['2099-06-01', '2099-08-09']);
+});
+
+// ── Asking before downloading ──
+
+const known = (pages, signedPath) => post(`${PATH}/known`, { schemaVersion: 1, deliveryId: randomUUID(), pages }, signedPath);
+const page = (digit, slug, category = 'latest_jobs') => ({ id: `sarkariresult-com_${digit.repeat(24)}`, url: `https://www.sarkariresult.com/2099/${slug}/`, category });
+async function readByPortal(slug, { kind = 'job', status = 'extracted', ...patch } = {}) {
+  const item = await GovPost.create({ slug, kind, title: `Fixture ${slug} 2099`, dedupeKey: slug, status: 'published', totalVacancies: 12, ...patch });
+  await GovSourceDoc.create({ _id: `sarkariresult:${slug}`, sourceKey: 'sarkariresult', url: `https://sarkariresult.com/2099/${slug}`, status, postId: item._id });
+  return item;
+}
+
+test('the lookup names only pages whose details the portal really has', async () => {
+  await readByPortal('read');
+  await readByPortal('waiting', { status: 'pending' });
+  await readByPortal('headline', { titleOnly: true });
+  await GovPost.create({ slug: 'n', kind: 'job', title: 'Fixture notice', dedupeKey: 'n', status: 'published', docHash: 'x', links: { notification: 'https://www.upsc.gov.in/uploads/a.pdf' } });
+  await GovPost.create({ slug: 'm', kind: 'job', title: 'Fixture notice', dedupeKey: 'm', status: 'published', links: { notification: 'https://www.upsc.gov.in/uploads/b.pdf' } });
+  await send(record());
+  const before = await GovPost.find().sort({ _id: 1 }).lean();
+  const answer = await known([
+    page('1', 'read'),
+    page('2', 'read', 'results'), // the same page, but its result is not known
+    page('3', 'waiting'), page('4', 'headline'), page('5', 'never-seen'),
+    { id: `upsc_${'6'.repeat(24)}`, url: 'https://www.upsc.gov.in/uploads/a.pdf', category: 'latest_jobs' },
+    { id: `upsc_${'7'.repeat(24)}`, url: 'https://www.upsc.gov.in/uploads/b.pdf', category: 'latest_jobs' },
+    { id: record().id, url: 'https://www.upsc.gov.in/elsewhere', category: 'latest_jobs' }, // delivered before
+  ]);
+  assert.deepEqual(answer.known, [page('1', 'read').id, `upsc_${'6'.repeat(24)}`, record().id]);
+  assert.deepEqual(await GovPost.find().sort({ _id: 1 }).lean(), before);
+});
+
+test('the lookup needs the same key and signature, and refuses anything malformed', async () => {
+  assert.equal((await known([page('1', 'a')], PATH)).status, 401);
+  assert.equal((await fetch(`${base}${PATH}/known`, { method: 'POST', body: '{}' })).status, 401);
+  assert.equal((await known([{ ...page('1', 'a'), url: 'file:///etc/passwd' }])).status, 422);
+  assert.equal((await known(Array.from({ length: 101 }, () => page('1', 'a')))).status, 422);
+});
+
+test('an unofficial copy of a page the portal has read makes no second post and changes nothing', async () => {
+  const item = await readByPortal('read');
+  const before = await GovPost.findById(item._id).lean();
+  const { id, url } = page('1', 'read');
+  const copy = (patch) => record({
+    id, title: 'Another headline of it 2099', importantLinks: { notificationPdf: null, applyOnline: null, other: [] },
+    source: { id: 'sarkariresult-com', hostname: 'www.sarkariresult.com', type: 'secondary', url: 'https://www.sarkariresult.com/', listingUrl: 'https://www.sarkariresult.com/', publishedAt: null },
+    verification: { status: 'DISCOVERED', evidenceAuthority: 'SECONDARY', warnings: [], conflicts: [], evidence: [] },
+    ...patch,
+  });
+  assert.equal((await send(copy(), { detailUrl: 'not a url' })).status, 422);
+  assert.equal((await send(copy(), { detailUrl: url })).result, 'DUPLICATE');
+  assert.deepEqual(await only(), before);
 });

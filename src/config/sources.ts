@@ -156,18 +156,18 @@ export const SOURCES: readonly SourceConfig[] = [
     name: 'SarkariResult.com',
     type: 'secondary',
     hostname: 'www.sarkariresult.com',
-    // Section pages, and articles, which are always two levels deep.
-    allowedPaths: [
-      /^\/(?:latestjob|result|admitcard|answerkey|admission|syllabus)\/$/,
-      /^\/[a-z0-9-]+\/[a-z0-9-]+\/$/,
-    ],
+    // The homepage, and articles, which are always two levels deep. Not the section pages.
+    allowedPaths: [/^\/$/, /^\/[a-z0-9-]+\/[a-z0-9-]+\/$/],
+    // One request shows the newest entries of every section.
     listings: {
-      latest_jobs: '/latestjob/',
-      results: '/result/',
-      admit_cards: '/admitcard/',
-      answer_keys: '/answerkey/',
-      admissions: '/admission/',
-      syllabus: '/syllabus/',
+      latest_jobs: '/',
+      results: '/',
+      admit_cards: '/',
+      answer_keys: '/',
+      admissions: '/',
+      syllabus: '/',
+      recruitment: '/',
+      notifications: '/',
     },
     permission: 'REQUIRES_PERMISSION',
     permissionNote:

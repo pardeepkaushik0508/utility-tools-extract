@@ -12,18 +12,24 @@ At most **40 requests to sources in any 24 hours**, one at a time. The service d
 - Without the database no request is sent; callers get `503 STORAGE_UNAVAILABLE`.
 - Requests to one source are 2–3 seconds apart. HTTP 401 or 403 stops a source until an operator's test succeeds.
 
+- While several sources are enabled, queued work gives none of them more than `MAX_SOURCE_SHARE_PERCENT` (60) of the limit. Close deadlines and direct `/extract` calls are exempt.
+
 ## Where requests are saved
 
 | Method | Effect |
 |---|---|
 | Saved pages and documents | A listing is reused for 6 hours, a detail page for 7 days, a document until its record changes |
+| One homepage | All sections of SarkariResult.com come from one request. Its section pages are never requested |
+| Comparison first | Every entry is compared with all stored records, of every source and category, before anything is queued |
+| UtilityTools asked first | A page whose details it already has is not downloaded. Its answers are not requests to a source |
+| Kept after a failure | A page that could not be parsed or stored is saved and read again, not requested again |
 | Conditional requests | `ETag` and `Last-Modified` are sent when the source gave them. The request still counts |
 | Listing first | Details are queued only for new or changed entries |
 | Queue keys | The same work is queued once |
 
 ## Reading it
 
-`GET /api/v1/budget` gives `maximum`, `used`, `remaining`, `reserved`, `available` and `nextAvailableAt`. `recentRequests` in `GET /api/v1/statistics` gives the reason for each request.
+`GET /api/v1/budget` gives `maximum`, `used`, `remaining`, `reserved`, `available` and `nextAvailableAt`. `recentRequests` in `GET /api/v1/statistics` gives the reason and the page type of each request; `externalRequests` adds them up, and `discovery` shows what the listing entries turned out to be.
 
 ## Evidence
 
@@ -37,4 +43,4 @@ At most **40 requests to sources in any 24 hours**, one at a time. The service d
 | Database away: 503, nothing sent | PASS |
 | Redirects, retries, failures count | PASS |
 
-Tests: `tests/integration/scheduler.test.ts`, `tests/integration/storage.test.ts`.
+Tests: `tests/integration/scheduler.test.ts`, `tests/integration/storage.test.ts`, `tests/integration/homepage.test.ts`. Measurements: [HOMEPAGE_FIRST_REPORT.md](HOMEPAGE_FIRST_REPORT.md).

@@ -1,4 +1,5 @@
 import type { CheerioAPI } from 'cheerio';
+import type { Category } from '../config/constants.ts';
 import {
   applyAges,
   applyDateLabel,
@@ -23,6 +24,16 @@ import { parserChanged, type SourceAdapter } from './types.ts';
 
 /** The site's own hosts. They hold its copies of notices, which are not the issuer's documents. */
 const OWN_HOST = /(?:^|\.)(?:sarkariresult\.com|sarkariresultportal\.com|sarkariresults\.org\.in)$/;
+/** Homepage sections by their heading. Any other section is kept under `notifications`. */
+const SECTIONS: [Category, RegExp][] = [
+  ['results', /^results?$/i],
+  ['admit_cards', /^admit cards?$/i],
+  ['latest_jobs', /^latest jobs?$/i],
+  ['answer_keys', /^answer keys?$/i],
+  ['syllabus', /^syllabus$/i],
+  ['admissions', /^admissions?$/i],
+  ['recruitment', /^(?:outsourcing|offline jobs?)\b/i],
+];
 const EXAM_STAGE =
   /\b(?:pre|prelims?|mains?|stage|tier|phase|paper|week|pet|pst|cbt|skill|typing|re|new|old)\b/i;
 
@@ -71,33 +82,45 @@ function readPostTables($: CheerioAPI, record: Notification): void {
 export const sarkariresultCom: SourceAdapter = {
   parseListing(markup, { source, category, url }) {
     const $ = parseMarkup(markup);
-    // Only the 100 newest; the thousands of older entries below them are an archive.
-    const list = $('ul.sarkari-quick-list').first();
-    if (!list.length) throw parserChanged('newest post list not found');
+    const sections = $('ul.sarkari-quick-list')
+      .toArray()
+      .map((ul) => {
+        const heading = clean($(ul).prev().text());
+        return { ul, category: SECTIONS.find(([, re]) => re.test(heading))?.[0] };
+      });
+    // Without the main sections the headings were renamed, and everything would be filed wrongly.
+    if (new Set(sections.map((s) => s.category).filter(Boolean)).size < 3)
+      throw parserChanged('homepage sections not found');
+    const lists = sections
+      .filter((s) => (s.category ?? 'notifications') === category)
+      .map((s) => s.ul);
     const drafts: Draft[] = [];
     const seen = new Set<string>();
     let skipped = 0;
-    for (const a of list.find('li a[href]').toArray()) {
-      const detailUrl = resolveUrl($(a).attr('href'), url);
+    for (const a of $(lists).find('li a[href]').toArray()) {
+      const href = resolveUrl($(a).attr('href'), url);
       const [, title, lastDate] = /^(.*?)(?:\s*\|\s*last date\s*:?\s*(.*))?$/i.exec(
         clean($(a).text()),
       )!;
-      const target = detailUrl ? new URL(detailUrl) : null;
+      const target = href ? new URL(href) : null;
+      // One address per article: no "www.", tracking parameter or missing slash makes it another.
+      const path = target?.pathname.toLowerCase().replace(/\/?$/, '/') ?? '';
       if (
         !title ||
-        target?.hostname !== source.hostname ||
-        !/^\/[a-z0-9-]+\/[a-z0-9-]+\/$/.test(target.pathname)
+        target?.hostname.replace(/^(?:www\.)?/, 'www.') !== source.hostname ||
+        !/^\/[a-z0-9-]+\/[a-z0-9-]+\/$/.test(path)
       ) {
         skipped++;
         continue;
       }
-      if (seen.has(target.pathname)) continue;
-      seen.add(target.pathname);
-      const record = createRecord(source, category, url, target.pathname, title);
+      if (seen.has(path)) continue;
+      seen.add(path);
+      const record = createRecord(source, category, url, path, title);
+      if (/\b(?:adv(?:er)?t|cen)\b/i.test(title)) setAdvertisementNumber(record, title);
       // For anything but a plain form ("Correction Form", "Exam City") it is some other deadline.
       if (lastDate && /online form/i.test(title) && !/correction|edit|\bfee\b/i.test(title))
         setDate(record, 'applicationEnd', lastDate);
-      drafts.push({ record, detailUrl: `https://${source.hostname}${target.pathname}` });
+      drafts.push({ record, detailUrl: `https://${source.hostname}${path}` });
     }
     return { drafts, skipped };
   },

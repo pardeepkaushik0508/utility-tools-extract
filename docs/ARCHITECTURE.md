@@ -31,9 +31,15 @@ record saved ─(same transaction)→ delivery queue → second Scheduler → si
 
 **The budget is a ledger.** Each request, redirect and retry inserts a row in an exclusive transaction before it is sent. The limit counts rows younger than 24 hours, so nothing resets at midnight or on restart, and all servers on one database share the limit. If the store fails, no request is sent. AI calls go to the AI providers, not to a source, and are counted separately.
 
-**Priorities age.** Order: close deadline (within 3 days), results, admit cards, corrections, recruitment, answer keys, admissions, other categories, older gaps. Every 6 hours of waiting is worth one level, so nothing waits for ever. A job is leased while it runs and returns by itself if the process dies.
+**Priorities age.** Order: close deadline (within 3 days), new admit cards and results, new jobs, corrections, answer keys, admissions, other categories. The backlog, which is whatever a listing held at the first look and what has waited since an earlier one, always comes after all of these, unless its deadline is close. Notices of past years are not queued unless `HISTORICAL_DISCOVERY=true`. Every day of waiting is worth one level, so nothing waits for ever. A job is leased while it runs and returns by itself if the process dies.
 
 **Incremental.** Listings are refreshed after `CACHE_TTL_SECONDS` when someone asks, conditionally where the source supports it. A detail page is fetched again only when its listing entry changes, a deadline within 3 days has not been checked for a day, or after 7 days.
+
+**Listings are compared before anything is queued.** One request can hold several categories. Every entry is compared, in a few batched queries, with all stored records by address and by recruitment (the distinctive words and the year of the headline, and an advertisement number that does not contradict). An entry is new, unchanged, possibly updated, a new stage, already saved, or completely known from another source; only what is really missing becomes a job. Stages stay separate records. A listing whose fingerprint did not change ends there.
+
+**UtilityTools is asked before a download.** It reads some of the same pages itself. Before the first download for a record without details, one signed question covers up to 100 queued pages; those it has read leave the queue. Only the exact address and the same kind of notice count. If it does not answer, the backlog waits an hour and news is fetched anyway. `/extract` calls do not ask.
+
+**A page is fetched once, whoever needs it.** There is no table of locks: requests are sent one at a time for the whole database, and the ledger refuses one whose page was saved in the meantime. AI work has its own lane, so it never holds up requests.
 
 **AI points, code decides.** The model gets the text of a saved detail page or document and no tools, and returns fields with quotes. A fact is used only if the quote is on the page word for word and contains the value; dates, amounts and links then go through the same parsers as everything else. It fills empty fields only, never overrides, and the record becomes `NEEDS_REVIEW`. Answers are stored by content hash and reused.
 

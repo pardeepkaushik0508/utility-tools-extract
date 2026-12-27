@@ -114,7 +114,7 @@ export function setup(overrides: Record<string, string> = {}, ai?: Anthropic, ai
     http,
     store,
     service,
-    scheduler: new Scheduler(service, log),
+    scheduler: new Scheduler(service.sourceWork, log),
     drain,
     app,
     logs: () => chunks.join(''),

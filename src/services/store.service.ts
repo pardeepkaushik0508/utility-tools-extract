@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { MAX_STORED_RECORDS, type Category } from '../config/constants.ts';
+import { MAX_STORED_RECORDS, PARSER_VERSION, type Category } from '../config/constants.ts';
 import type { Env } from '../config/env.ts';
 import { todayInIndia } from '../extractors/finalize.ts';
 import { sha256 } from '../extractors/record.ts';
@@ -10,18 +10,24 @@ import { Timings } from '../utils/timings.ts';
 import type { Notification } from '../validators/notification.schema.ts';
 import { isComplete, lastDeadline, type CoverageRow } from './coverage.ts';
 import { createPool, storageError, type Client, type Database } from './database.ts';
-import type { Known } from './deduplication.service.ts';
+import { recruitmentKey, type Known } from './deduplication.service.ts';
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
 const RETENTION_MS = 30 * DAY_MS;
-/** Waiting this long is worth one priority level, so every job is eventually the most urgent. */
-export const AGING_MS = 6 * 60 * 60 * 1000;
+/**
+ * Waiting this long is worth one priority level, so every job is eventually the most urgent. A day,
+ * because a first look at a homepage queues more than one day's budget, and that backlog must not
+ * overtake the results and admit cards that appear meanwhile.
+ */
+export const AGING_MS = DAY_MS;
 
 /** Why an external request was made. The text is what the statistics endpoint shows. */
 export const REASONS = {
   FIRST_FETCH: 'No usable saved copy of this page existed when a caller needed it.',
   CACHE_REFRESH: 'The saved copy had expired when a caller needed it.',
   MISSING_DETAILS: 'A notification was missing details that only its detail page can supply.',
+  LISTING_CHANGED: 'The listing entry changed after the saved detail page was fetched.',
+  NEW_STAGE: 'A new stage of a known recruitment was announced on an already saved page.',
   DEADLINE_VERIFICATION: 'An application or fee deadline is close and was not checked for a day.',
   SOURCE_UPDATE: 'The source signalled an update.',
   WEBHOOK: 'An authorised webhook announced new information.',
@@ -37,8 +43,10 @@ export const URGENT_REASONS: readonly Reason[] = [
   'ADMIN_TEST',
 ];
 
+export type PageType = 'HOMEPAGE' | 'CATEGORY' | 'DETAIL' | 'DOCUMENT';
 export interface Intent {
   reason: Reason;
+  pageType?: PageType;
   /** Page key; a copy saved after `since` by another worker makes the request unnecessary. */
   key: string;
   since: number;
@@ -55,6 +63,13 @@ export interface SavedPage {
   fetchedAt: number;
   etag: string | null;
   lastModified: string | null;
+  /** False: kept so that a later version can read it without another request. */
+  parsed?: boolean;
+}
+export interface PageState {
+  key: string;
+  fetchedAt: number;
+  outdated: boolean;
 }
 export interface Job {
   key: string;
@@ -78,6 +93,7 @@ export interface StoredRecord {
   record: Notification;
   changedAt: number;
   checkedAt: number;
+  detailUrl: string | null;
 }
 
 export interface HistoryEntry {
@@ -93,6 +109,7 @@ export interface Delivery {
   attempts: number;
   /** Grows with every change of the record, so a receiver can ignore a late older version. */
   revision: number;
+  detailUrl: string | null;
   record: Notification;
 }
 export type DeliveryStatus = 'PENDING' | 'DELIVERED' | 'REJECTED' | 'DEAD' | 'SUPERSEDED';
@@ -106,13 +123,23 @@ type StoreEnv = Pick<
   | 'REQUEST_TIMEOUT_MS'
   | 'CACHE_MAX_ENTRIES'
 >;
-interface RecordRow {
+interface RecordRow extends StoredRecord {
+  listedAt: number | null;
+}
+export interface RelatedRecord {
   record: Notification;
-  changedAt: number;
-  checkedAt: number;
+  detailUrl: string | null;
+  matchKey: string | null;
 }
 
-const RECORD = 'record, changed_at AS "changedAt", checked_at AS "checkedAt"';
+const RECORD =
+  'record, changed_at AS "changedAt", checked_at AS "checkedAt", listed_at AS "listedAt", detail_url AS "detailUrl"';
+/** An unchanged listing is not saved again; when it was last seen counts as its retrieval time. */
+function current({ record, listedAt, ...rest }: RecordRow): StoredRecord {
+  if (record.extraction.level === 'LISTING' && listedAt)
+    record.source.fetchedAt = new Date(listedAt).toISOString();
+  return { record, ...rest };
+}
 const JOB = `key, kind, source_id AS "sourceId", category, record_id AS "recordId", reason, priority,
   enqueued_at AS "enqueuedAt", not_before AS "notBefore", attempts`;
 
@@ -248,13 +275,14 @@ export class Store {
       if (gap > 0) return { state: 'WAIT', ms: Math.min(gap, minIntervalMs) };
 
       const row = await this.#get<{ id: number }>(
-        `INSERT INTO requests (at, source_id, path, kind, reason) VALUES ($1, $2, $3, $4, $5)
-         RETURNING id`,
+        `INSERT INTO requests (at, source_id, path, kind, reason, page_type)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
         now,
         sourceId,
         path,
         kind,
         intent.reason,
+        intent.pageType ?? null,
       );
       return { state: 'GRANTED', id: row!.id };
     });
@@ -302,8 +330,10 @@ export class Store {
       kind: RequestKind;
       reason: Reason;
       outcome: string | null;
+      pageType: PageType | null;
     }>(
-      `SELECT at, source_id AS "sourceId", path, kind, reason, outcome FROM requests
+      `SELECT at, source_id AS "sourceId", path, kind, reason, outcome, page_type AS "pageType"
+       FROM requests
        WHERE at > $1 ORDER BY id DESC`,
       Date.now() - DAY_MS,
     );
@@ -315,12 +345,83 @@ export class Store {
     }));
   }
 
+  /** The last 24 hours by kind of page. Redirects and retries are counted apart. */
+  async externalRequests() {
+    const rows = await this.#all<{ type: PageType | null; kind: RequestKind; n: number }>(
+      'SELECT page_type AS type, kind, count(*) AS n FROM requests WHERE at > $1 GROUP BY page_type, kind',
+      Date.now() - DAY_MS,
+    );
+    const sum = (test: (r: (typeof rows)[number]) => boolean) =>
+      rows.filter(test).reduce((total, r) => total + r.n, 0);
+    const first = (type: PageType) => sum((r) => r.kind === 'INITIAL' && r.type === type);
+    return {
+      total: sum(() => true),
+      homepage: first('HOMEPAGE'),
+      category: first('CATEGORY'),
+      detail: first('DETAIL'),
+      document: first('DOCUMENT'),
+      redirects: sum((r) => r.kind === 'REDIRECT'),
+      retries: sum((r) => r.kind === 'RETRY'),
+    };
+  }
+
+  /** Sources that made `limit` requests in the window, and when each falls below it again. */
+  async sourcesAtLimit(limit: number): Promise<Map<string, number>> {
+    const rows = await this.#all<{ sourceId: string; at: number }>(
+      'SELECT source_id AS "sourceId", at FROM requests WHERE at > $1 ORDER BY at DESC',
+      Date.now() - DAY_MS,
+    );
+    const seen = new Map<string, number>();
+    const full = new Map<string, number>();
+    for (const { sourceId, at } of rows) {
+      const n = (seen.get(sourceId) ?? 0) + 1;
+      seen.set(sourceId, n);
+      if (n === limit) full.set(sourceId, at + DAY_MS);
+    }
+    return full;
+  }
+
   // ---- saved pages -----------------------------------------------------------------------------
 
   async pageFetchedAt(key: string): Promise<number | undefined> {
     return (
       await this.#get<{ at: number }>('SELECT fetched_at AS at FROM pages WHERE key = $1', key)
     )?.at;
+  }
+
+  async pageStates(keys: string[]): Promise<Map<string, PageState>> {
+    const rows = await this.#all<PageState>(
+      'SELECT key, fetched_at AS "fetchedAt", outdated FROM pages WHERE key = ANY($1)',
+      keys,
+    );
+    return new Map(rows.map((r) => [r.key, r]));
+  }
+
+  /** The next reader of these pages asks the source again. */
+  async markOutdated(keys: string[]): Promise<void> {
+    if (!keys.length) return;
+    await this.#run('UPDATE pages SET outdated = true WHERE key = ANY($1)', keys);
+    // What could not be read of the older version no longer stands in for the newer one.
+    await this.#run(
+      'DELETE FROM pages WHERE key = ANY($1)',
+      keys.map((k) => `failed|${k}`),
+    );
+  }
+
+  async listingHash(key: string): Promise<string | null> {
+    const row = await this.#get<{ hash: string | null }>(
+      'SELECT listing_hash AS hash FROM pages WHERE key = $1',
+      key,
+    );
+    return row?.hash ?? null;
+  }
+
+  async setListingHash(key: string, hash: string): Promise<void> {
+    await this.#run('UPDATE pages SET listing_hash = $1 WHERE key = $2', hash, key);
+  }
+
+  async deletePage(key: string): Promise<void> {
+    await this.#run('DELETE FROM pages WHERE key = $1', key);
   }
 
   async page(key: string): Promise<SavedPage | undefined> {
@@ -335,10 +436,12 @@ export class Store {
   /** Replaces every older copy of the same URL, whatever listing entry it was read for. */
   async savePage(key: string, url: string, page: SavedPage): Promise<void> {
     await this.#exclusive(async () => {
+      const hash = await this.listingHash(key);
       await this.#run('DELETE FROM pages WHERE url = $1 OR key = $2', url, key);
       await this.#run(
-        `INSERT INTO pages (key, url, body, content_hash, fetched_at, etag, last_modified)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        `INSERT INTO pages (key, url, body, content_hash, fetched_at, etag, last_modified,
+           parser_version, status, listing_hash)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         key,
         url,
         gzipSync(page.body),
@@ -346,6 +449,9 @@ export class Store {
         page.fetchedAt,
         page.etag,
         page.lastModified,
+        PARSER_VERSION,
+        page.parsed === false ? 'PARSER_FAILED' : 'PARSED',
+        hash,
       );
       await this.#run(
         'DELETE FROM pages WHERE key IN (SELECT key FROM pages ORDER BY fetched_at DESC LIMIT 1000000 OFFSET $1)',
@@ -355,7 +461,11 @@ export class Store {
   }
 
   async touchPage(key: string, fetchedAt: number): Promise<void> {
-    await this.#run('UPDATE pages SET fetched_at = $1 WHERE key = $2', fetchedAt, key);
+    await this.#run(
+      'UPDATE pages SET fetched_at = $1, outdated = false WHERE key = $2',
+      fetchedAt,
+      key,
+    );
   }
 
   async pageCount(): Promise<number> {
@@ -365,7 +475,8 @@ export class Store {
   // ---- records ---------------------------------------------------------------------------------
 
   async record(id: string): Promise<StoredRecord | undefined> {
-    return this.#get<RecordRow>(`SELECT ${RECORD} FROM records WHERE id = $1`, id);
+    const row = await this.#get<RecordRow>(`SELECT ${RECORD} FROM records WHERE id = $1`, id);
+    return row && current(row);
   }
 
   async recordsById(ids: string[]): Promise<Map<string, StoredRecord>> {
@@ -373,15 +484,54 @@ export class Store {
       `SELECT ${RECORD} FROM records WHERE id = ANY($1)`,
       ids,
     );
-    return new Map(rows.map((r) => [r.record.id, r]));
+    return new Map(rows.map((r) => [r.record.id, current(r)]));
+  }
+
+  /** Everything stored about these pages or recruitments, from any source and category. */
+  async relatedRecords(detailUrls: string[], matchKeys: string[]): Promise<RelatedRecord[]> {
+    return this.#all<RelatedRecord>(
+      `SELECT record, detail_url AS "detailUrl", match_key AS "matchKey" FROM records
+       WHERE detail_url = ANY($1) OR match_key = ANY($2)`,
+      detailUrls,
+      matchKeys,
+    );
+  }
+
+  /** Records what an unchanged listing confirms, without writing the records again. */
+  async touchRecords(ids: string[], fetchedAt: number): Promise<void> {
+    await this.#run(
+      'UPDATE records SET seen_at = $1, listed_at = $1 WHERE id = ANY($2)',
+      fetchedAt,
+      ids,
+    );
+  }
+
+  /** Makes records of an earlier version comparable. Does nothing once all are. */
+  async indexRecords(): Promise<void> {
+    for (;;) {
+      const rows = await this.#all<{ id: string; record: Notification }>(
+        'SELECT id, record FROM records WHERE match_key IS NULL LIMIT 500',
+      );
+      if (!rows.length) return;
+      await this.#exclusive(async () => {
+        for (const { id, record: r } of rows)
+          await this.#run(
+            'UPDATE records SET match_key = $1, detail_url = $2 WHERE id = $3',
+            recruitmentKey(r) ?? '',
+            r.source.url === r.source.listingUrl ? null : r.source.url,
+            id,
+          );
+      });
+    }
   }
 
   /** Records whose application or fee date is `today` or later. */
   async openRecords(today: string): Promise<StoredRecord[]> {
-    return this.#all<RecordRow>(
+    const rows = await this.#all<RecordRow>(
       `SELECT ${RECORD} FROM records WHERE deadline >= $1 ORDER BY id`,
       today,
     );
+    return rows.map(current);
   }
 
   async known(): Promise<(Known & { id: string })[]> {
@@ -405,8 +555,8 @@ export class Store {
     changedAfter: number;
     limit: number;
   }): Promise<Notification[]> {
-    const rows = await this.#all<{ record: Notification }>(
-      `SELECT record FROM records WHERE ($1::text IS NULL OR source_id = $1)
+    const rows = await this.#all<RecordRow>(
+      `SELECT ${RECORD} FROM records WHERE ($1::text IS NULL OR source_id = $1)
        AND ($2::text IS NULL OR category = $2) AND ($3::text[] IS NULL OR status = ANY($3))
        AND changed_at > $4 AND id > $5 COLLATE "C" ORDER BY id COLLATE "C" LIMIT $6`,
       filter.sourceId ?? null,
@@ -416,14 +566,16 @@ export class Store {
       filter.cursor ?? '',
       filter.limit,
     );
-    return rows.map((r) => r.record);
+    return rows.map((r) => current(r).record);
   }
 
   /**
    * Saves records and, in the same transaction, queues each version that differs from the stored one
    * for delivery. A version still waiting to be sent is replaced by the newer one.
    */
-  async saveRecords(entries: { record: Notification; changedAt: number }[]): Promise<void> {
+  async saveRecords(
+    entries: { record: Notification; changedAt: number; detailUrl?: string | null | undefined }[],
+  ): Promise<void> {
     if (!entries.length) return;
     await this.#exclusive(async () => {
       const now = Date.now();
@@ -439,13 +591,16 @@ export class Store {
       );
       await this.#run(
         `INSERT INTO records (id, source_id, category, status, level, complete, ai, deadline,
-           fingerprint, listing_fingerprint, record, changed_at, seen_at)
-         SELECT *, $13::bigint FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
-           $6::boolean[], $7::boolean[], $8::text[], $9::text[], $10::text[], $11::json[], $12::bigint[])
+           fingerprint, listing_fingerprint, record, changed_at, match_key, detail_url, seen_at)
+         SELECT *, $15::bigint FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+           $6::boolean[], $7::boolean[], $8::text[], $9::text[], $10::text[], $11::json[], $12::bigint[],
+           $13::text[], $14::text[])
          WHERE true ON CONFLICT (id) DO UPDATE SET status = excluded.status, level = excluded.level,
            complete = excluded.complete, ai = excluded.ai, deadline = excluded.deadline,
            fingerprint = excluded.fingerprint, listing_fingerprint = excluded.listing_fingerprint,
-           record = excluded.record, changed_at = excluded.changed_at, seen_at = excluded.seen_at`,
+           record = excluded.record, changed_at = excluded.changed_at, seen_at = excluded.seen_at,
+           match_key = excluded.match_key, listed_at = NULL,
+           detail_url = COALESCE(excluded.detail_url, records.detail_url)`,
         ids,
         records.map((r) => r.source.id),
         records.map((r) => r.category),
@@ -458,6 +613,12 @@ export class Store {
         records.map((r) => r.listingFingerprint),
         records.map((r) => JSON.stringify(r)),
         entries.map((e) => e.changedAt),
+        records.map((r) => recruitmentKey(r) ?? ''),
+        entries.map(
+          (e) =>
+            e.detailUrl ??
+            (e.record.source.url === e.record.source.listingUrl ? null : e.record.source.url),
+        ),
         now,
       );
       const changed = records.filter((r) => before.get(r.id) !== r.fingerprint);
@@ -493,12 +654,12 @@ export class Store {
 
   /** Returns false when the same work was already queued; the more urgent of the two wins. */
   async enqueue(job: NewJob): Promise<boolean> {
-    return (await this.enqueueAll([job])) === 1;
+    return (await this.enqueueAll([job])).size === 1;
   }
 
-  /** Returns how many of the jobs were not queued before. */
-  async enqueueAll(jobs: NewJob[]): Promise<number> {
-    if (!jobs.length) return 0;
+  /** Returns the keys of the jobs that were not queued before. */
+  async enqueueAll(jobs: NewJob[]): Promise<Set<string>> {
+    if (!jobs.length) return new Set();
     // One row per key: a statement cannot update the same row twice.
     const unique = new Map<string, NewJob>();
     for (const job of jobs) {
@@ -509,10 +670,9 @@ export class Store {
     const now = Date.now();
     const list = [...unique.values()];
     return this.#exclusive(async () => {
-      const { n: queued } = (await this.#get<{ n: number }>(
-        'SELECT count(*) AS n FROM jobs WHERE key = ANY($1)',
-        [...unique.keys()],
-      ))!;
+      const queued = await this.#all<{ key: string }>('SELECT key FROM jobs WHERE key = ANY($1)', [
+        ...unique.keys(),
+      ]);
       await this.#run(
         `INSERT INTO jobs
            (key, kind, source_id, category, record_id, reason, priority, not_before, enqueued_at)
@@ -531,10 +691,12 @@ export class Store {
         list.map((j) => j.notBefore ?? now),
         now,
       );
-      const added = list.length - queued;
+      const added = new Set(unique.keys());
+      for (const { key } of queued) added.delete(key);
       const listings = list.filter((j) => j.kind === 'LISTING').length;
       // Only listing jobs are requested by callers, and they never share a call with other kinds.
-      if (listings > added) await this.count('duplicateRequestsPrevented', listings - added);
+      if (listings > added.size)
+        await this.count('duplicateRequestsPrevented', listings - added.size);
       return added;
     });
   }
@@ -544,18 +706,26 @@ export class Store {
    * the job becomes visible again by itself, later each time: a document that crashes the process
    * must not use up the request budget.
    */
-  claim(leaseMs: number, aiReady: boolean, mayFetch = true): Promise<Job | undefined> {
+  claim(
+    leaseMs: number,
+    aiReady: boolean,
+    mayFetch = true,
+    /** Used up their share of the budget; only urgent work may still contact them. */
+    sourcesAtLimit: string[] = [],
+  ): Promise<Job | undefined> {
     return this.#exclusive(async () => {
       const now = Date.now();
       const job = await this.#get<Job>(
         `SELECT ${JOB} FROM jobs WHERE not_before <= $1 AND (
-           (kind = 'AI' AND $2) OR (kind <> 'AI' AND ($3 OR ($4 AND reason = ANY($5)))))
+           (kind = 'AI' AND $2) OR (kind <> 'AI' AND (
+             ($3 AND NOT (source_id = ANY($6))) OR ($4 AND reason = ANY($5)))))
          ORDER BY priority::bigint * ${AGING_MS} + enqueued_at, key COLLATE "C" LIMIT 1`,
         now,
         aiReady,
         mayFetch && (await this.#freeAt(false, now)) <= now,
         mayFetch && (await this.#freeAt(true, now)) <= now,
         URGENT_REASONS,
+        sourcesAtLimit,
       );
       if (!job) return undefined;
       const hiddenFor = Math.min(leaseMs * 4 ** Math.min(job.attempts, 9), DAY_MS);
@@ -596,7 +766,8 @@ export class Store {
     return this.#exclusive(async () => {
       const now = Date.now();
       const next = await this.#get<Delivery>(
-        `SELECT d.id, d.attempts + 1 AS attempts, r.changed_at AS revision, r.record
+        `SELECT d.id, d.attempts + 1 AS attempts, r.changed_at AS revision, r.record,
+           r.detail_url AS "detailUrl"
          FROM deliveries d JOIN records r ON r.id = d.record_id
          WHERE d.status = 'PENDING' AND d.next_attempt_at <= $1
          ORDER BY d.next_attempt_at, d.created_at, d.id LIMIT 1`,
@@ -852,6 +1023,15 @@ export class Store {
       name,
       by,
     );
+  }
+
+  /** All counters that begin with `prefix`, without it. */
+  async counters(prefix: string): Promise<Record<string, number>> {
+    const rows = await this.#all<{ name: string; value: number }>(
+      'SELECT name, value FROM counters WHERE name LIKE $1 ORDER BY name',
+      `${prefix}%`,
+    );
+    return Object.fromEntries(rows.map((r) => [r.name.slice(prefix.length), r.value]));
   }
 
   async counter(name: string): Promise<number> {

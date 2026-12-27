@@ -80,7 +80,8 @@ const schema = z
       .default('data-extract-service/1.0'),
     CACHE_ENABLED: bool(true),
     CACHE_TTL_SECONDS: int(21600, 1, 86400),
-    CACHE_MAX_ENTRIES: int(200, 1, 2000),
+    // Seven days of details at 40 requests a day, and the listings.
+    CACHE_MAX_ENTRIES: int(300, 1, 2000),
     MEMORY_SOFT_LIMIT_MB: int(380, 100, 16384),
     REQUEST_TIMEOUT_MS: int(15000, 100, 60000),
     OPERATION_TIMEOUT_MS: int(25000, 100, 90000),
@@ -89,6 +90,10 @@ const schema = z
     MAX_REQUESTS_PER_24_HOURS: int(40, 1, 40),
     MAX_CONCURRENT_REQUESTS: int(1, 1, 1),
     RESERVED_REQUESTS: int(2, 0, 39),
+    /** While several sources are enabled, queued work gives none of them more of the budget than this. */
+    MAX_SOURCE_SHARE_PERCENT: int(60, 10, 100),
+    /** Whether notices of past years are worth requests. They are listed either way. */
+    HISTORICAL_DISCOVERY: bool(false),
     PERSISTENT_BUDGET: alwaysOn,
     INCREMENTAL_SYNC: alwaysOn,
     DUPLICATE_PREVENTION: alwaysOn,

@@ -33,18 +33,31 @@ const isDate = (v) =>
 const isListOf = (test) => (v) => Array.isArray(v) && v.length <= 2000 && v.every((item) => test(item));
 const everyValue = (o, test) => isObject(o) && Object.entries(o).every(([k, v]) => k === 'other' || test(v));
 
+const RECORD_ID = /^[a-z0-9-]{1,40}_[0-9a-f]{24}$/;
+const MAX_LOOKUP = 100;
+
+/** The first problem of a lookup, or null. */
+function problemOfLookup(message) {
+  if (!isObject(message) || Object.keys(message).some((k) => !['schemaVersion', 'deliveryId', 'pages'].includes(k))) return 'body';
+  if (message.schemaVersion !== 1) return 'schemaVersion';
+  if (!UUID.test(message.deliveryId)) return 'deliveryId';
+  const isPage = (p) => isObject(p) && RECORD_ID.test(p.id) && isUrl(p.url) && CATEGORIES.has(p.category);
+  return Array.isArray(message.pages) && message.pages.length <= MAX_LOOKUP && message.pages.every(isPage) ? null : 'pages';
+}
+
 /** The first problem of a message, or null. Checks everything the store reads. */
 function problemOf(message) {
   if (!isObject(message)) return 'body';
-  const extra = Object.keys(message).find((k) => !['schemaVersion', 'deliveryId', 'revision', 'record'].includes(k));
+  const extra = Object.keys(message).find((k) => !['schemaVersion', 'deliveryId', 'revision', 'detailUrl', 'record'].includes(k));
   if (extra) return `unknown field ${extra.slice(0, 40)}`;
   if (message.schemaVersion !== 1) return 'schemaVersion';
   if (!UUID.test(message.deliveryId)) return 'deliveryId';
   if (!isCount(message.revision)) return 'revision';
+  if (message.detailUrl !== undefined && !orNull(isUrl)(message.detailUrl)) return 'detailUrl';
   const r = message.record;
   if (!isObject(r)) return 'record';
   const checks = {
-    id: /^[a-z0-9-]{1,40}_[0-9a-f]{24}$/.test(r.id),
+    id: RECORD_ID.test(r.id),
     title: isText(r.title, 500),
     category: CATEGORIES.has(r.category),
     fingerprint: /^[0-9a-f]{64}$/.test(r.fingerprint),
@@ -72,7 +85,7 @@ function problemOf(message) {
 
 /**
  * apiKeys, signingSecrets: the current value and, while a secret is being replaced, the previous one.
- * store: { begin(deliveryId, version), apply(message), finish(deliveryId, result), abort(deliveryId) }.
+ * store: { begin(deliveryId, version), apply(message), finish(deliveryId, result), abort(deliveryId), held(pages) }.
  */
 function createIngest({ apiKeys, signingSecrets, store, log = console }) {
   const keys = apiKeys.filter(Boolean);
@@ -87,7 +100,7 @@ function createIngest({ apiKeys, signingSecrets, store, log = console }) {
     return matchesAny(token, keys) ? next() : refuse(res, 401, 'UNAUTHENTICATED');
   };
 
-  router.post('/', authenticate, express.raw({ type: 'application/json', limit: '1mb', inflate: false }), async (req, res) => {
+  const verify = (problemOfMessage) => (req, res, next) => {
     const timestamp = req.get('x-extract-timestamp') || '';
     const deliveryId = req.get('idempotency-key') || '';
     const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
@@ -105,11 +118,29 @@ function createIngest({ apiKeys, signingSecrets, store, log = console }) {
     } catch {
       return refuse(res, 400, 'INVALID_JSON');
     }
-    const problem = problemOf(message);
+    const problem = problemOfMessage(message);
     if (problem || message.deliveryId !== deliveryId) {
       return res.status(422).json({ success: false, error: { code: 'INVALID_RECORD', field: problem || 'deliveryId' } });
     }
+    res.locals.message = message;
+    return next();
+  };
+  const signed = (problemOfMessage) => [authenticate, express.raw({ type: 'application/json', limit: '1mb', inflate: false }), verify(problemOfMessage)];
 
+  // Which of these pages the portal has read already, so that the service need not download them. Changes nothing.
+  router.post('/known', signed(problemOfLookup), async (_req, res) => {
+    const { deliveryId, pages } = res.locals.message;
+    try {
+      return res.json({ success: true, deliveryId, known: await store.held(pages) });
+    } catch (error) {
+      log.error('[extract-ingest] lookup', error.message);
+      return refuse(res, 500, 'INTERNAL_ERROR');
+    }
+  });
+
+  router.post('/', signed(problemOf), async (_req, res) => {
+    const { message } = res.locals;
+    const { deliveryId } = message;
     try {
       // The same delivery again, a retry or a replay, gets the first answer and changes nothing.
       // Not the body: a retry may carry a newer retrieval time of the same version.

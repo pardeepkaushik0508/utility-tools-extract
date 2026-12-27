@@ -36,6 +36,7 @@ try {
     })),
   );
   await store.prune();
+  await store.indexRecords();
 } catch (err) {
   log.error({ err }, 'could not prepare the database');
   process.exit(1);
@@ -48,10 +49,13 @@ const service = new ExtractionService(
   new AiService(env, store, log, shutdown.signal),
   log,
 );
-const scheduler = new Scheduler(service, log);
+const scheduler = new Scheduler(service.sourceWork, log);
+// Apart, so that a slow AI answer never holds up the discovery of news.
+const aiScheduler = new Scheduler(service.aiWork, log);
 const delivery = new DeliveryService(env, store, log, shutdown.signal);
 const deliveries = new Scheduler(delivery, log);
 service.onSaved = () => delivery.onWork?.();
+service.askReceiver = (pages) => delivery.known(pages);
 const pruning = setInterval(() => {
   store.prune().catch((err: unknown) => log.error({ err }, 'pruning failed'));
 }, DAY_MS);
@@ -65,6 +69,7 @@ const server = app.listen(env.PORT, env.HOST, (err) => {
   }
   log.info({ operation: 'start', port: env.PORT, nodeEnv: env.NODE_ENV }, 'listening');
   scheduler.start();
+  aiScheduler.start();
   deliveries.start();
 });
 server.headersTimeout = 10_000;
@@ -76,7 +81,7 @@ function stop(reason: string): void {
   log.info({ operation: 'stop', reason }, 'shutting down');
   shutdown.abort();
   clearInterval(pruning);
-  const stopped = [scheduler.stop(), deliveries.stop()];
+  const stopped = [scheduler.stop(), aiScheduler.stop(), deliveries.stop()];
   server.close(
     () =>
       void Promise.allSettled([...stopped, http.close(), delivery.close()])

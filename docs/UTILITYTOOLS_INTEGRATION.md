@@ -10,6 +10,23 @@ UtilityTools worker ── signal, every 6 hours ──▶ this service ──�
 - Setup, settings, publishing rules and the exact contract: [the receiver](../integrations/utilitytools/README.md).
 - Endpoints of this service: [API.md](API.md).
 
+## Configuration
+
+Create two different secrets with `npm run generate-secret`. Both applications need the same values:
+
+| Here | Value | In UtilityTools |
+|---|---|---|
+| `DELIVERY_URL` | `https://utilitytools.in/api/integrations/data-extract`, exactly: no port, query or last slash | – |
+| `DELIVERY_API_KEY` | First secret, at least 32 characters | `DATA_EXTRACT_API_KEY` |
+| `DELIVERY_SIGNING_SECRET` | Second secret, at least 32 characters | `DATA_EXTRACT_SIGNING_SECRET` |
+| `API_KEY` | Already set | `DATA_EXTRACT_SERVICE_KEY`, for signals (optional) |
+| – | – | `DATA_EXTRACT_URL`: the `https://` address of this service, for signals (optional) |
+| `CACHE_MAX_ENTRIES` | `300` | – |
+
+- The three `DELIVERY_*` values belong together: with only some of them the service does not start. `API_KEY` and both secrets must all differ.
+- Set UtilityTools first. Until it has both secrets it answers 404, and deliveries here wait.
+- `CACHE_MAX_ENTRIES=300` is the default. Set it where an older `.env` says 200.
+
 ## Who decides what
 
 | | This service | UtilityTools |
@@ -22,6 +39,7 @@ UtilityTools worker ── signal, every 6 hours ──▶ this service ──�
 ## Guarantees
 
 - **Nothing is lost.** A record and its delivery are stored together. If UtilityTools is away, deliveries wait and are repeated for up to ten attempts; then `POST /api/v1/deliveries/retry` sends them again.
+- **Nothing is downloaded twice.** Before a download this service asks which pages UtilityTools has read. An unofficial copy of such a page creates no second post.
 - **Nothing is applied twice.** Deliveries carry an id and a revision. Repeated, late and out-of-order ones change nothing.
 - **Nobody else can deliver.** Each delivery needs the key and a signature over time, id, path and content.
 - **The browser is not involved.** All keys stay on the two servers.

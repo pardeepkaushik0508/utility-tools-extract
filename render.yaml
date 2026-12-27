@@ -49,6 +49,9 @@ services:
         sync: false
       - key: ANTHROPIC_API_KEY
         sync: false
+      # Every detail page of a week. A lower value makes the service download pages again.
+      - key: CACHE_MAX_ENTRIES
+        value: 300
       # All three or none.
       - key: DELIVERY_URL
         sync: false

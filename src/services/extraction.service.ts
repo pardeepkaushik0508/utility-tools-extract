@@ -1,5 +1,6 @@
 import { ADAPTERS } from '../adapters/index.ts';
 import {
+  BACKLOG_PRIORITY,
   CATEGORIES,
   CATEGORY_PRIORITY,
   DEADLINE_WINDOW_DAYS,
@@ -7,6 +8,7 @@ import {
   MAX_LISTING_ITEMS,
   MAX_NOTICE_AGE_DAYS,
   MAX_STALE_MS,
+  PARSER_VERSION,
   SIGNAL_SPACING_MS,
   type Category,
 } from '../config/constants.ts';
@@ -16,7 +18,7 @@ import { applyFacts, pageText } from '../extractors/facts.extractor.ts';
 import { finalize, todayInIndia } from '../extractors/finalize.ts';
 import { parseMarkup } from '../extractors/html.ts';
 import { applyPdf, pdfText, type PdfText } from '../extractors/pdf.extractor.ts';
-import type { Draft } from '../extractors/record.ts';
+import { sha256, type Draft } from '../extractors/record.ts';
 import { assertAllowedUrl } from '../security/url-guard.ts';
 import { AppError, toAppError } from '../utils/errors.ts';
 import { Limiter } from '../utils/limiter.ts';
@@ -32,19 +34,26 @@ import type {
 import { AiUnavailable, type AiService } from './ai.service.ts';
 import { coverage, deadlines } from './coverage.ts';
 import {
+  classifyListing,
   compareWithKnown,
   reconcile,
   type ChangeType,
+  recruitmentKey,
   type Known,
+  type ListingKind,
 } from './deduplication.service.ts';
 import { HealthService } from './health.service.ts';
-import type { HttpService, Validators } from './http.service.ts';
+import { MAX_LOOKUP, type Lookup } from './delivery.service.ts';
+import type { FetchResult, HttpService, Validators } from './http.service.ts';
+import type { Worker } from './scheduler.service.ts';
 import {
   DAY_MS,
   URGENT_REASONS,
   type Job,
   type NewJob,
+  type PageType,
   type Reason,
+  type RelatedRecord,
   type Store,
   type StoredRecord,
 } from './store.service.ts';
@@ -52,6 +61,7 @@ import {
 interface CachedPage extends Validators {
   value: unknown;
   fetchedAt: number;
+  outdated: boolean;
 }
 interface Page<T> {
   value: T;
@@ -99,6 +109,11 @@ const MAX_AI_ATTEMPTS = 3;
 
 const iso = (ms: number) => new Date(ms).toISOString();
 const pdfKey = (url: string) => `pdf|${url}`;
+const detailKey = (url: string) => `detail|${url}`;
+/** A download no parser could read. Kept beside the last good copy, which it must not replace. */
+const failedKey = (key: string) => `failed|${key}`;
+/** Documents of these list people by name; that is nothing an AI provider needs to see. */
+const CANDIDATE_LISTS: readonly Category[] = ['results', 'merit_lists', 'document_verification'];
 /** Whole days from today in India to the nearest open deadline; null when there is none ahead. */
 function daysToDeadline(r: Notification, now: number): number | null {
   const today = Date.parse(todayInIndia(now));
@@ -112,8 +127,14 @@ const parserFailed = () =>
   new AppError('SOURCE_PARSER_CHANGED', 502, 'Rows were present but none could be read.');
 
 /** False for closed notices, and for old ones that name no open deadline. */
-function worthReading(r: Notification, now: number): boolean {
+function worthReading(r: Notification, now: number, historical: boolean): boolean {
   if (r.verification.status === 'EXPIRED') return false;
+  if (historical) return true;
+  // Results of last year's recruitments still appear; those of the years before are an archive.
+  const years = (r.title.match(/\b20\d\d\b/g) ?? []).map(Number);
+  const thisYear = Number(todayInIndia(now).slice(0, 4));
+  if (years.length && Math.max(...years) < thisYear - 1 && daysToDeadline(r, now) === null)
+    return false;
   const published = r.source.publishedAt?.date;
   const age = published ? now - Date.parse(published) : 0;
   return age <= MAX_NOTICE_AGE_DAYS * DAY_MS || daysToDeadline(r, now) !== null;
@@ -121,10 +142,21 @@ function worthReading(r: Notification, now: number): boolean {
 
 export class ExtractionService {
   readonly health: HealthService;
-  /** Set by the scheduler; called whenever work is queued. */
-  onWork: (() => void) | undefined;
+  /** Queued work in two lanes, each for a scheduler of its own. */
+  readonly sourceWork: Worker = {
+    onWork: undefined,
+    runNextJob: () => this.runNextJob('SOURCES'),
+    nextWorkAt: () => this.nextWorkAt('SOURCES'),
+  };
+  readonly aiWork: Worker = {
+    onWork: undefined,
+    runNextJob: () => this.runNextJob('AI'),
+    nextWorkAt: () => this.nextWorkAt('AI'),
+  };
   /** Called after records were saved, which may have queued deliveries. */
   onSaved: (() => void) | undefined;
+  /** Asks UtilityTools which pages it has read; null when it does not answer. */
+  askReceiver: ((pages: Lookup[]) => Promise<Set<string> | null>) | undefined;
   readonly #env: Env;
   readonly #http: HttpService;
   readonly #store: Store;
@@ -132,6 +164,10 @@ export class ExtractionService {
   readonly #log: Logger;
   readonly #pages: LruMap<CachedPage>;
   readonly #inFlight = new Map<string, { view: string; page: Promise<Page<unknown>> }>();
+  /** Listings being compared with the database; other callers wait, so each entry is judged once. */
+  readonly #ingesting = new Map<string, Promise<void>>();
+  /** Answers that could not be saved because the database was away. */
+  readonly #unsaved = new Map<string, { result: FetchResult; fetchedAt: number }>();
   readonly #global: Limiter;
   readonly #startedAt = Date.now();
   readonly #stats = {
@@ -154,6 +190,11 @@ export class ExtractionService {
     this.#log = log;
     this.#pages = new LruMap(env.CACHE_MAX_ENTRIES);
     this.#global = new Limiter(env.MAX_CONCURRENT_REQUESTS, 50);
+  }
+
+  #wake(): void {
+    this.sourceWork.onWork?.();
+    this.aiWork.onWork?.();
   }
 
   // ---- source registry -------------------------------------------------------------------------
@@ -194,15 +235,16 @@ export class ExtractionService {
 
   /** The saved copy, parsed. Memory only avoids parsing again; the store is what counts. */
   async #load<T>(key: string, parse: Parser<T>, view = key): Promise<CachedPage | undefined> {
-    const fetchedAt = await this.#store.pageFetchedAt(key);
-    if (fetchedAt === undefined) return undefined;
+    const state = (await this.#store.pageStates([key])).get(key);
+    if (!state) return undefined;
+    const { fetchedAt, outdated } = state;
     const parsed = this.#pages.get(view);
-    if (parsed?.fetchedAt === fetchedAt) return parsed;
+    if (parsed?.fetchedAt === fetchedAt) return { ...parsed, outdated };
     const saved = await this.#store.page(key);
     if (!saved) return undefined;
     try {
       const { body, ...rest } = saved;
-      const entry: CachedPage = { ...rest, value: await this.#parse(parse, body) };
+      const entry: CachedPage = { ...rest, outdated, value: await this.#parse(parse, body) };
       this.#pages.set(view, entry);
       return entry;
     } catch (err) {
@@ -233,7 +275,7 @@ export class ExtractionService {
     const entry = this.#env.CACHE_ENABLED ? await this.#load(key, parse, view) : undefined;
     const age = entry ? Date.now() - entry.fetchedAt : Infinity;
     const ttl = isListing ? this.#env.CACHE_TTL_SECONDS * 1000 : DETAIL_TTL_MS;
-    if (entry && !options.force && age < ttl) {
+    if (entry && !options.force && !entry.outdated && age < ttl) {
       this.#stats.cacheHits++;
       return {
         value: entry.value as T,
@@ -252,16 +294,48 @@ export class ExtractionService {
       throw page.staleBecause ?? parserFailed();
     }
 
-    this.#stats.cacheMisses++;
+    // Nothing may be awaited between the check above and the entry below, or two callers would fetch.
     const usable = age < (isListing ? 0 : DETAIL_TTL_MS) + MAX_STALE_MS ? entry : undefined;
     const reason = options.reason ?? (entry ? 'CACHE_REFRESH' : 'FIRST_FETCH');
-    const page = this.#refresh(source, url, key, view, parse, usable, {
-      ...options,
-      reason,
-      since,
-    }).finally(() => this.#inFlight.delete(key));
+    const work = async (): Promise<Page<T>> => {
+      if (!options.force) {
+        try {
+          const reread = await this.#reread(key, url, parse, view, ttl);
+          if (reread) return reread;
+        } catch (err) {
+          if (!entry) throw err;
+          const { value, fetchedAt } = entry;
+          return { value: value as T, fetchedAt, cached: true, staleBecause: toAppError(err) };
+        }
+      }
+      this.#stats.cacheMisses++;
+      return this.#refresh(source, url, key, view, parse, usable, { ...options, reason, since });
+    };
+    const page = work().finally(() => this.#inFlight.delete(key));
     this.#inFlight.set(key, { view, page });
     return page;
+  }
+
+  /**
+   * A page that could not be read when it was fetched. The parser may have learned to since; if not,
+   * asking the source for the same page again would not help.
+   */
+  async #reread<T>(
+    key: string,
+    url: string,
+    parse: Parser<T>,
+    view: string,
+    ttl: number,
+  ): Promise<Page<T> | null> {
+    const failed = await this.#store.page(failedKey(key));
+    if (!failed || Date.now() - failed.fetchedAt >= ttl) return null;
+    const value = await this.#parse(parse, failed.body);
+    await this.#store.batch(async () => {
+      await this.#store.savePage(key, url, failed);
+      await this.#store.deletePage(failedKey(key));
+    });
+    this.#pages.set(view, { ...failed, value, outdated: false });
+    return { value, fetchedAt: failed.fetchedAt, cached: false, staleBecause: null };
   }
 
   async #refresh<T>(
@@ -291,7 +365,14 @@ export class ExtractionService {
       });
     };
     try {
-      const result = await this.#global.run(async () => {
+      const pageType: PageType = pdf
+        ? 'DOCUMENT'
+        : key !== url
+          ? 'DETAIL'
+          : new URL(url).pathname === '/'
+            ? 'HOMEPAGE'
+            : 'CATEGORY';
+      const fetch = async () => {
         // Checked when the slot is granted, so queued work stops as soon as a source refuses.
         await this.health.assertCanFetch(source, probe);
         this.#stats.upstreamFetches++;
@@ -299,27 +380,42 @@ export class ExtractionService {
           source,
           url,
           entry,
-          { reason, key, since },
+          { reason, key, since, pageType },
           pdf ? 'pdf' : 'markup',
         );
-      });
-      const fetchedAt = Date.now();
+      };
+      const answer = this.#unsaved.get(key) ?? {
+        result: await this.#global.run(fetch),
+        fetchedAt: Date.now(),
+      };
+      this.#unsaved.set(key, answer);
+      const { result, fetchedAt } = answer;
       if (result.notModified) {
         this.#stats.upstreamNotModified++;
         await this.#store.touchPage(key, fetchedAt);
-        this.#pages.set(view, { ...entry!, fetchedAt });
+        this.#unsaved.delete(key);
+        this.#pages.set(view, { ...entry!, fetchedAt, outdated: false });
         await this.health.success(source.id);
         await log('not_modified');
         return { value: entry!.value as T, fetchedAt, cached: true, staleBecause: null };
       }
-      const value = await this.#parse(parse, result.body);
+      const { etag, lastModified } = result;
+      const page = { body: result.body, fetchedAt, etag, lastModified };
+      let value: T;
+      try {
+        value = await this.#parse(parse, result.body);
+      } catch (err) {
+        await this.#store.savePage(failedKey(key), failedKey(url), { ...page, parsed: false });
+        this.#unsaved.delete(key);
+        throw err;
+      }
       if (process.memoryUsage().rss > this.#env.MEMORY_SOFT_LIMIT_MB * 1048576) {
         this.#log.warn({ operation: 'memory' }, 'soft memory limit reached; page cache cleared');
         this.#pages.clear();
       }
-      const { etag, lastModified } = result;
-      await this.#store.savePage(key, url, { body: result.body, fetchedAt, etag, lastModified });
-      this.#pages.set(view, { value, fetchedAt, etag, lastModified });
+      await this.#store.savePage(key, url, page);
+      this.#unsaved.delete(key);
+      this.#pages.set(view, { value, fetchedAt, etag, lastModified, outdated: false });
       await this.health.success(source.id);
       await log('ok');
       return { value, fetchedAt, cached: false, staleBecause: null };
@@ -387,56 +483,138 @@ export class ExtractionService {
   ): Promise<Page<ParsedListing>> {
     const { url, parse, view } = this.#listingPage(source, category);
     const page = await this.#page(source, url, parse, options, url, view);
-    if (page.cached) return page;
-    await this.#ingest(source, page);
-    for (const other of Object.keys(source.listings) as Category[]) {
-      if (other === category || source.listings[other] !== source.listings[category]) continue;
-      const sibling = this.#listingPage(source, other);
-      const saved = await this.#load(url, sibling.parse, sibling.view);
-      if (saved) await this.#ingest(source, { ...page, value: saved.value as ParsedListing });
+    // After "not modified" too: an earlier process may have stopped before comparing the entries.
+    if (page.staleBecause || (page.cached && !options.force)) {
+      await this.#ingesting.get(url);
+      return page;
     }
+    const work = (async () => {
+      const drafts = [...page.value.drafts];
+      for (const other of Object.keys(source.listings) as Category[]) {
+        if (other === category || source.listings[other] !== source.listings[category]) continue;
+        const sibling = this.#listingPage(source, other);
+        const saved = await this.#load(url, sibling.parse, sibling.view);
+        if (saved) drafts.push(...(saved.value as ParsedListing).drafts);
+      }
+      await this.#ingest(source, url, page.fetchedAt, drafts);
+    })().finally(() => this.#ingesting.delete(url));
+    this.#ingesting.set(url, work);
+    await work;
     return page;
   }
 
-  /** Remembers every item of a listing and queues the detail pages and documents that are missing. */
-  async #ingest(source: SourceConfig, page: Page<ParsedListing>): Promise<void> {
-    const listings = page.value.drafts.flatMap((draft) => {
-      const listing = finalize(draft.record, page.fetchedAt);
-      return listing ? [{ draft, listing }] : [];
+  /**
+   * Compares every entry of a listing with the whole database, in a handful of queries, and queues
+   * the detail pages and documents that are really missing. An unchanged listing ends here.
+   */
+  async #ingest(
+    source: SourceConfig,
+    url: string,
+    fetchedAt: number,
+    drafts: Draft[],
+  ): Promise<void> {
+    const hasDetailPages = !!ADAPTERS[source.id]!.parseDetail;
+    const listings = drafts.flatMap((draft) => {
+      const listing = finalize(draft.record, fetchedAt);
+      const detailUrl = hasDetailPages ? draft.detailUrl : null;
+      return listing ? [{ detailUrl, listing }] : [];
     });
+    const ids = listings.map((l) => l.listing.id);
+    // The day is part of it, because deadlines pass without the listing changing.
+    const hash = sha256(
+      [
+        PARSER_VERSION,
+        todayInIndia(fetchedAt),
+        ...listings.map((l) => l.listing.id + l.listing.listingFingerprint).sort(),
+      ].join('|'),
+    );
     await this.#store.batch(async () => {
-      const known = await this.#store.recordsById(listings.map((l) => l.listing.id));
-      const jobs: NewJob[] = [];
-      for (const { draft, listing } of listings) {
-        const previous = known.get(listing.id)?.record;
-        const hasDetails =
-          previous?.extraction.level === 'DETAIL' &&
-          previous.listingFingerprint === listing.listingFingerprint;
-        const kind =
-          draft.detailUrl && ADAPTERS[source.id]!.parseDetail
-            ? 'DETAIL'
-            : this.#pdfUrl(source, listing)
-              ? 'PDF'
-              : null;
-        if (kind && !hasDetails && worthReading(listing, page.fetchedAt)) {
+      const kinds: Partial<Record<ListingKind, number>> = {};
+      const lastHash = await this.#store.listingHash(url);
+      if (lastHash === hash) {
+        await this.#store.touchRecords(ids, fetchedAt);
+        kinds.UNCHANGED_RECORD = ids.length;
+      } else {
+        const urls = [...new Set(listings.flatMap((l) => l.detailUrl ?? []))];
+        const keys = listings.map((l) => recruitmentKey(l.listing));
+        const known = await this.#store.recordsById(ids);
+        const pages = await this.#store.pageStates(urls.map(detailKey));
+        const byUrl = new Map<string, RelatedRecord[]>();
+        const byKey = new Map<string, RelatedRecord[]>();
+        for (const r of await this.#store.relatedRecords(
+          urls,
+          keys.filter((k) => k !== null),
+        )) {
+          if (r.detailUrl) byUrl.set(r.detailUrl, [...(byUrl.get(r.detailUrl) ?? []), r]);
+          if (r.matchKey) byKey.set(r.matchKey, [...(byKey.get(r.matchKey) ?? []), r]);
+        }
+        const jobs: NewJob[] = [];
+        const outdated = new Map<string, string>();
+        for (const [i, { detailUrl, listing }] of listings.entries()) {
+          const previous = known.get(listing.id)?.record;
+          const page = detailUrl ? pages.get(detailKey(detailUrl)) : undefined;
+          const samePage = detailUrl ? (byUrl.get(detailUrl) ?? []) : [];
+          const kind = classifyListing(
+            listing,
+            detailUrl,
+            previous,
+            [...samePage, ...(byKey.get(keys[i] ?? '') ?? [])],
+            !!page && !page.outdated && fetchedAt - page.fetchedAt < DETAIL_TTL_MS,
+          );
+          kinds[kind] = (kinds[kind] ?? 0) + 1;
+          const hasDetails = kind === 'UNCHANGED_RECORD' && previous?.extraction.level === 'DETAIL';
+          const work = detailUrl ? 'DETAIL' : this.#pdfUrl(source, listing) ? 'PDF' : null;
+          if (
+            !work ||
+            hasDetails ||
+            kind === 'CROSS_SOURCE_DUPLICATE' ||
+            !worthReading(listing, fetchedAt, this.#env.HISTORICAL_DISCOVERY)
+          )
+            continue;
+          const isChange = kind === 'POSSIBLY_UPDATED' && previous?.extraction.level === 'DETAIL';
+          const isStage = kind === 'NEW_RECRUITMENT_STAGE' && samePage.length > 0;
+          if (detailUrl && (isChange || isStage))
+            outdated.set(`DETAIL|${listing.id}`, detailKey(detailUrl));
+          // Not news: it was there at the first look, or has been waiting since an earlier one.
+          const backlog = lastHash === null || kind === 'UNCHANGED_RECORD';
           jobs.push({
-            kind,
+            kind: work,
             sourceId: source.id,
             category: listing.category,
             recordId: listing.id,
-            reason: 'MISSING_DETAILS',
-            priority: this.#detailPriority(listing, previous),
+            reason: isChange ? 'LISTING_CHANGED' : isStage ? 'NEW_STAGE' : 'MISSING_DETAILS',
+            priority: this.#detailPriority(listing, previous, backlog),
           });
         }
+        // The other entries of a page that is fetched again are read from the same new copy.
+        const again = new Set(outdated.values());
+        const queued = new Set(jobs.map((j) => j.recordId));
+        for (const { detailUrl, listing } of listings)
+          if (detailUrl && again.has(detailKey(detailUrl)) && !queued.has(listing.id))
+            jobs.push({
+              kind: 'DETAIL',
+              sourceId: source.id,
+              category: listing.category,
+              recordId: listing.id,
+              reason: 'LISTING_CHANGED',
+              priority: this.#detailPriority(listing, known.get(listing.id)?.record),
+            });
+        const added = await this.#store.enqueueAll(jobs);
+        // Work that was queued before has marked its page already, or has had it read since.
+        const stale = [...outdated].filter(([job]) => added.has(job)).map(([, key]) => key);
+        await this.#store.markOutdated([...new Set(stale)]);
+        await this.#remember(
+          listings.map((l) => l.listing),
+          known,
+          new Map(listings.map((l) => [l.listing.id, l.detailUrl])),
+        );
+        await this.#store.setListingHash(url, hash);
       }
-      await this.#store.enqueueAll(jobs);
-      await this.#remember(
-        listings.map((l) => l.listing),
-        known,
-      );
+      for (const [kind, n] of Object.entries(kinds))
+        await this.#store.count(`discovery.${kind}`, n);
     });
     this.onSaved?.();
-    this.onWork?.();
+    this.#wake();
   }
 
   // ---- official documents ----------------------------------------------------------------------
@@ -481,16 +659,20 @@ export class ExtractionService {
     return finalize(record, fetchedAt);
   }
 
-  #detailPriority(listing: Notification, previous: Notification | undefined): number {
+  #detailPriority(
+    listing: Notification,
+    previous: Notification | undefined,
+    backlog = false,
+  ): number {
     const days = daysToDeadline(listing, Date.now());
     if (days !== null && days <= DEADLINE_WINDOW_DAYS) return 1;
-    // A changed entry whose details were known is a correction; one long known is an older gap.
+    // A changed entry whose details were known is a correction.
     if (previous?.extraction.level === 'DETAIL')
       return Math.min(CATEGORY_PRIORITY[listing.category], CATEGORY_PRIORITY.corrections);
-    return previous ? 9 : CATEGORY_PRIORITY[listing.category];
+    return CATEGORY_PRIORITY[listing.category] + (backlog ? BACKLOG_PRIORITY : 0);
   }
 
-  // A detail record builds on its listing entry, so a changed entry must not reuse the old one.
+  // The page is saved once for all entries that lead to it; what is read from it depends on the entry.
   #detailPage(source: SourceConfig, draft: Draft, listing: Notification) {
     const url = draft.detailUrl!;
     const parse = async (markup: string): Promise<Notification> => {
@@ -506,7 +688,8 @@ export class ExtractionService {
       await this.#applySavedPdf(source, record);
       return record;
     };
-    return { url, parse, key: `${url}|${listing.listingFingerprint}` };
+    const view = `${url}|${listing.id}|${listing.listingFingerprint}`;
+    return { url, parse, key: detailKey(url), view };
   }
 
   async #detail(
@@ -515,15 +698,20 @@ export class ExtractionService {
     listing: Notification,
     options: FetchOptions = {},
   ): Promise<Page<Notification>> {
-    const { url, parse, key } = this.#detailPage(source, draft, listing);
+    const { url, parse, key, view } = this.#detailPage(source, draft, listing);
     const page = await this.#page(
       source,
       url,
       parse,
       { reason: 'MISSING_DETAILS', ...options },
       key,
+      view,
     );
-    if (page.cached) return page;
+    // Another entry may have fetched the page; this one still needs its own reading.
+    if (page.cached) {
+      const stored = (await this.#store.record(listing.id))?.record;
+      if (page.staleBecause || stored?.extraction.level === 'DETAIL') return page;
+    }
     const job = {
       sourceId: source.id,
       category: listing.category,
@@ -543,7 +731,7 @@ export class ExtractionService {
         kind: 'PDF',
         priority: this.#detailPriority(listing, undefined),
       });
-    this.onWork?.();
+    this.#wake();
     return page;
   }
 
@@ -694,15 +882,23 @@ export class ExtractionService {
     };
   }
 
-  /** Keeps detail data when a later listing-only run sees the same, unchanged listing entry. */
-  async #remember(records: Notification[], loaded?: Map<string, StoredRecord>): Promise<void> {
+  /**
+   * Keeps detail data when a later run sees the listing entry only. If that entry changed, the details
+   * stay until its page was read again: a headline must not replace them.
+   */
+  async #remember(
+    records: Notification[],
+    loaded?: Map<string, StoredRecord>,
+    detailUrls?: Map<string, string | null>,
+  ): Promise<void> {
     const known = loaded ?? (await this.#store.recordsById(records.map((r) => r.id)));
-    const entries = new Map<string, { record: Notification; changedAt: number }>();
+    const entries = new Map<string, Parameters<Store['saveRecords']>[0][number]>();
     for (const record of records) {
       const previous = known.get(record.id);
       const same = previous && compareWithKnown(record, previous.record) === 'UNCHANGED';
+      const ownPage = previous && previous.record.source.url !== previous.record.source.listingUrl;
       if (
-        same &&
+        (same || ownPage) &&
         previous.record.extraction.level === 'DETAIL' &&
         record.extraction.level !== 'DETAIL'
       )
@@ -711,7 +907,7 @@ export class ExtractionService {
       const changedAt = same
         ? previous.changedAt
         : Math.max(Date.now(), (previous?.changedAt ?? 0) + 1);
-      entries.set(record.id, { record, changedAt });
+      entries.set(record.id, { record, changedAt, detailUrl: detailUrls?.get(record.id) });
     }
     await this.#store.saveRecords([...entries.values()]);
   }
@@ -746,7 +942,7 @@ export class ExtractionService {
       });
       queued.push({ category, alreadyQueued: !added, notBefore: iso(notBefore) });
     }
-    this.onWork?.();
+    this.#wake();
     return queued;
   }
 
@@ -836,15 +1032,26 @@ export class ExtractionService {
     return now < midnight + to * HOUR_MS ? now : midnight + DAY_MS + from * HOUR_MS;
   }
 
+  /** Sources whose queued work must wait for the others, and until when. A single source has it all. */
+  async #sourcesAtLimit(): Promise<Map<string, number>> {
+    const enabled = SOURCES.filter((s) => ADAPTERS[s.id] && isEnabled(s, this.#env));
+    const { MAX_REQUESTS_PER_24_HOURS: budget, MAX_SOURCE_SHARE_PERCENT: share } = this.#env;
+    if (enabled.length < 2) return new Map();
+    return this.#store.sourcesAtLimit(Math.max(1, Math.floor((budget * share) / 100)));
+  }
+
   /** Runs the most urgent eligible job. False when nothing may run now. */
-  async runNextJob(): Promise<boolean> {
-    await this.#queueDeadlineChecks();
-    await this.#queueRefreshes();
+  async runNextJob(lane: 'SOURCES' | 'AI' | 'ALL' = 'ALL'): Promise<boolean> {
+    if (lane !== 'AI') {
+      await this.#queueDeadlineChecks();
+      await this.#queueRefreshes();
+    }
     const now = Date.now();
     const job = await this.#store.claim(
       JOB_LEASE_MS,
-      this.#ai.state === 'READY',
-      this.#opensAt(now) <= now,
+      lane !== 'SOURCES' && this.#ai.state === 'READY',
+      lane !== 'AI' && this.#opensAt(now) <= now,
+      lane === 'AI' ? [] : [...(await this.#sourcesAtLimit()).keys()],
     );
     if (!job) return false;
     try {
@@ -875,9 +1082,9 @@ export class ExtractionService {
   ): Promise<void> {
     let record: Notification | null | undefined;
     if (draft.detailUrl && ADAPTERS[source.id]!.parseDetail) {
-      const { parse, key } = this.#detailPage(source, draft, listing);
-      this.#pages.delete(key);
-      const entry = await this.#load(key, parse);
+      const { parse, key, view } = this.#detailPage(source, draft, listing);
+      this.#pages.delete(view);
+      const entry = await this.#load(key, parse, view);
       record = entry && finalize(entry.value as Notification, entry.fetchedAt);
     } else record = await this.#fromDocument(source, draft, listing, fetchedAt);
     if (record) await this.#remember([record]);
@@ -891,8 +1098,8 @@ export class ExtractionService {
     const { draft, listing } = found;
     let record = draft.record;
     if (draft.detailUrl && ADAPTERS[source.id]!.parseDetail) {
-      const { parse, key } = this.#detailPage(source, draft, listing);
-      record = ((await this.#load(key, parse))?.value as Notification | undefined) ?? record;
+      const { parse, key, view } = this.#detailPage(source, draft, listing);
+      record = ((await this.#load(key, parse, view))?.value as Notification | undefined) ?? record;
     }
     const url = this.#pdfUrl(source, record);
     if (!url) return;
@@ -910,6 +1117,7 @@ export class ExtractionService {
     await this.#rebuild(source, found);
     if (this.#ai.state !== 'OFF' && !page.cached)
       await this.#store.enqueue({ ...job, kind: 'AI', priority: CATEGORY_PRIORITY[job.category] });
+    this.#wake();
   }
 
   async #fetchFor(job: Job): Promise<void> {
@@ -929,9 +1137,11 @@ export class ExtractionService {
     // Gone from the listing, or closed since it was queued: no longer worth a request.
     const found = await this.#savedDraft(source, job);
     if (!found || found.listing.verification.status === 'EXPIRED') return;
+    if (await this.#heldElsewhere(source, job, found)) return;
     if (job.kind === 'PDF') return this.#fetchPdf(source, job, found);
     const { draft, listing } = found;
     if (!draft.detailUrl) return;
+    const started = Date.now();
     const page = await this.#detail(source, draft, listing, {
       reason,
       force:
@@ -939,8 +1149,59 @@ export class ExtractionService {
         !(await alreadyDone(this.#detailPage(source, draft, listing).key)),
     });
     if (page.staleBecause) throw page.staleBecause;
+    // "Not modified" was a request as well, so what counts is whether the copy is older than this job's turn.
+    if (page.fetchedAt < started) await this.#store.count('duplicateRequestsPrevented');
     const record = finalize(page.value, page.fetchedAt);
     if (record) await this.#remember([record]);
+  }
+
+  /** The page or document this job would download. */
+  #target(source: SourceConfig, job: Job, record: Notification, detailUrl: string | null) {
+    return job.kind === 'PDF' ? this.#pdfUrl(source, record) : detailUrl;
+  }
+
+  /**
+   * True if UtilityTools has the details of a record that has none here, so nothing is downloaded.
+   * One question covers the queue; whatever it settles leaves the queue without a request.
+   */
+  async #heldElsewhere(
+    source: SourceConfig,
+    job: Job,
+    { draft, listing }: { draft: Draft; listing: Notification },
+  ): Promise<boolean> {
+    if (!this.askReceiver) return false;
+    const queued = (await this.#store.jobs()).filter(
+      (j) => (j.kind === 'DETAIL' || j.kind === 'PDF') && j.recordId && j.key !== job.key,
+    );
+    const records = await this.#store.recordsById([job, ...queued].map((j) => j.recordId!));
+    if (records.get(job.recordId!)?.record.extraction.level === 'DETAIL') return false;
+    const url = this.#target(source, job, draft.record, draft.detailUrl);
+    if (
+      !url ||
+      (await this.#store.pageFetchedAt(job.kind === 'PDF' ? pdfKey(url) : detailKey(url)))
+    )
+      return false;
+    const keys = new Map([[job.recordId!, job.key]]);
+    const pages: Lookup[] = [{ id: job.recordId!, url, category: listing.category }];
+    for (const j of queued) {
+      const stored = records.get(j.recordId!);
+      const from = SOURCES.find((s) => s.id === j.sourceId);
+      if (!stored || !from || stored.record.extraction.level === 'DETAIL') continue;
+      const other = this.#target(from, j, stored.record, stored.detailUrl);
+      if (!other || pages.length >= MAX_LOOKUP || keys.has(j.recordId!)) continue;
+      keys.set(j.recordId!, j.key);
+      pages.push({ id: j.recordId!, url: other, category: j.category });
+    }
+    const known = await this.askReceiver(pages);
+    if (!known) {
+      // News is worth a request that may turn out to be unnecessary; what is old can wait.
+      if (job.priority < BACKLOG_PRIORITY) return false;
+      throw new AppError('RECEIVER_UNAVAILABLE', 503, 'UtilityTools did not answer.', 3600);
+    }
+    const settled = pages.filter((p) => known.has(p.id)).map((p) => keys.get(p.id)!);
+    await this.#store.complete(...settled);
+    if (settled.length) await this.#store.count('detailsHeldByUtilityTools', settled.length);
+    return known.has(job.recordId!);
   }
 
   /** Works on saved text only. The answers are stored, then the saved content is read with them. */
@@ -952,13 +1213,14 @@ export class ExtractionService {
     const texts: string[] = [];
     let record = draft.record;
     if (draft.detailUrl && ADAPTERS[source.id]!.parseDetail) {
-      const { url, parse, key } = this.#detailPage(source, draft, listing);
+      const { url, parse, key, view } = this.#detailPage(source, draft, listing);
       const saved = await this.#store.page(key);
       if (saved) texts.push(pageText(parseMarkup(saved.body), url));
-      record = ((await this.#load(key, parse))?.value as Notification | undefined) ?? record;
+      record = ((await this.#load(key, parse, view))?.value as Notification | undefined) ?? record;
     }
     const document = await this.#savedPdf(source, record);
-    if (document && !document.pdf.problem) texts.push(pdfText(document.pdf));
+    if (document && !document.pdf.problem && !CANDIDATE_LISTS.includes(job.category))
+      texts.push(pdfText(document.pdf));
     if (!texts.length) return;
     const started = Date.now();
     for (const text of texts) {
@@ -995,6 +1257,7 @@ export class ExtractionService {
         'SOURCE_CIRCUIT_OPEN',
         'SERVICE_BUSY',
         'SHUTTING_DOWN',
+        'RECEIVER_UNAVAILABLE',
       ].includes(err.code)
     )
       wait = (err.retryAfterSeconds ?? 300) * 1000;
@@ -1026,18 +1289,22 @@ export class ExtractionService {
   }
 
   /** The earliest time any queued work or deadline check may run; null when there is none. */
-  async nextWorkAt(): Promise<number | null> {
+  async nextWorkAt(lane: 'SOURCES' | 'AI' | 'ALL' = 'ALL'): Promise<number | null> {
     // First, because they can add jobs.
-    const deadline = await this.#queueDeadlineChecks();
-    const refresh = await this.#queueRefreshes();
+    const deadline = lane === 'AI' ? null : await this.#queueDeadlineChecks();
+    const refresh = lane === 'AI' ? null : await this.#queueRefreshes();
+    const atLimit = await this.#sourcesAtLimit();
     const opens = this.#opensAt(Date.now());
     const { nextRequestAt, nextUrgentRequestAt } = await this.#store.budget();
     const times = (await this.#store.jobs())
-      .filter((j) => j.kind !== 'AI' || this.#ai.state === 'READY')
+      .filter((j) =>
+        j.kind === 'AI' ? lane !== 'SOURCES' && this.#ai.state === 'READY' : lane !== 'AI',
+      )
       .map((j) => {
         if (j.kind === 'AI') return j.notBefore;
-        const free = URGENT_REASONS.includes(j.reason) ? nextUrgentRequestAt : nextRequestAt;
-        return Math.max(j.notBefore, free, opens);
+        if (URGENT_REASONS.includes(j.reason))
+          return Math.max(j.notBefore, nextUrgentRequestAt, opens);
+        return Math.max(j.notBefore, nextRequestAt, opens, atLimit.get(j.sourceId) ?? 0);
       });
     if (deadline !== null) times.push(deadline);
     if (refresh !== null) times.push(refresh);
@@ -1145,7 +1412,7 @@ export class ExtractionService {
     });
     if (page.staleBecause) throw page.staleBecause;
     await this.#store.releaseSource(id);
-    this.onWork?.();
+    this.#wake();
     return {
       sourceId: id,
       category,
@@ -1296,7 +1563,14 @@ export class ExtractionService {
   history = (limit: number) => this.#store.history(false, limit);
 
   async deliveries() {
-    return { enabled: !!this.#env.DELIVERY_URL, ...(await this.#store.deliveryReport()) };
+    const enabled = !!this.#env.DELIVERY_URL;
+    return {
+      enabled,
+      disabledReason: enabled
+        ? null
+        : 'DELIVERY_URL, DELIVERY_API_KEY and DELIVERY_SIGNING_SECRET are not set. Records wait in the queue.',
+      ...(await this.#store.deliveryReport()),
+    };
   }
 
   /** Sends rejected and given-up records again, after the cause was fixed. */
@@ -1322,7 +1596,11 @@ export class ExtractionService {
       cachedPages: await this.#store.pageCount(),
       storedRecords: notifications.total,
       memoryRssMb: Math.round(process.memoryUsage().rss / 1048576),
+      externalRequests: await this.#store.externalRequests(),
+      // Entries seen in listings since the database was created, by what they turned out to be.
+      discovery: await this.#store.counters('discovery.'),
       duplicateRequestsPrevented: await this.#store.counter('duplicateRequestsPrevented'),
+      detailsHeldByUtilityTools: await this.#store.counter('detailsHeldByUtilityTools'),
       requestBudget: {
         ...budget,
         nextRequestAt: iso(budget.nextRequestAt),

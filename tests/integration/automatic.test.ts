@@ -174,3 +174,15 @@ describe('daily budget in India', () => {
     expect((await t.store.budget()).indiaDay).toMatchObject({ date: '2098-12-26', consumed: 40 });
   });
 });
+
+describe('settings', () => {
+  it.each([
+    ['OPERATING_HOURS', '23-4'],
+    ['OPERATING_HOURS', '4-25'],
+    ['REFRESH_INTERVAL_HOURS', '0'],
+    ['DISABLED_SOURCES', 'gsc'],
+    ['AI_PROVIDER_ORDER', 'groq,openai'],
+  ])('refuses %s=%s', (name, value) => {
+    expect(() => setup({ [name]: value })).toThrow(name);
+  });
+});

@@ -101,6 +101,9 @@ const schema = z
     MAX_PDF_PAGES: int(60, 1, 300),
     PDF_TIMEOUT_MS: int(20000, 100, 60000),
     PDF_MEMORY_MB: int(160, 32, 1024),
+    /** Pages without usable text, such as scans, that are recognised from their picture; 0 turns it off. */
+    OCR_MAX_PAGES: int(10, 0, 60),
+    OCR_TIMEOUT_MS: int(240000, 1000, 480000),
     // Where finished records are sent. All three are needed; without them records wait in the queue.
     DELIVERY_URL: z.string().max(500).refine(isDeliveryUrl, DELIVERY_URL_RULE).optional(),
     DELIVERY_API_KEY: apiKey.optional(),

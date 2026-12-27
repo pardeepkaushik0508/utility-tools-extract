@@ -21,6 +21,7 @@ describe('reports', () => {
       available: 37,
       windowHours: 24,
       nextAvailableAt: null,
+      indiaDay: { date: expect.stringMatching(/^\d{4}-\d\d-\d\d$/), consumed: 1, maximum: 40 },
     });
     const coverage = await t.read('coverage');
     expect(coverage).toMatchObject({ supported: 17, covered: 1 });

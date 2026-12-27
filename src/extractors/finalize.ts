@@ -23,6 +23,8 @@ const REVIEW_CODES = new Set([
   'DATE_UNPARSED',
   'AI_EXTRACTED',
   'PDF_UNREADABLE',
+  'PDF_OCR',
+  'TABLE_INCOMPLETE',
   'AGE_ORDER',
 ]);
 

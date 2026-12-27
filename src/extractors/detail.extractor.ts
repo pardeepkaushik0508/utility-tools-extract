@@ -1,6 +1,7 @@
 import type { CheerioAPI } from 'cheerio';
 import type { DateField, LinkField, Notification } from '../validators/notification.schema.ts';
 import { parseDate } from './date.extractor.ts';
+import { english } from './hindi.ts';
 import { clean, isOfficialUrl, readTable, resolveUrl } from './html.ts';
 import {
   addConflict,
@@ -34,11 +35,13 @@ const DATE_LABELS: [DateField, RegExp][] = [
 
 /** Applies a "label: value" date statement. Unknown labels are ignored, never approximated. */
 export function applyDateLabel(record: Notification, label: string, value: string): void {
-  const key = label
+  const key = english(label)
     .toLowerCase()
     .replace(/[^a-z ]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+  // Sending a printed copy has a later date of its own.
+  if (/\bhard cop|\bprint/.test(key)) return;
   const field = DATE_LABELS.find(([, re]) => re.test(key))?.[0];
   if (field) {
     setDate(record, field, value);
@@ -70,8 +73,8 @@ const FEE_LABELS = [
 ] as const;
 
 export function applyFee(record: Notification, label: string, value: string): void {
-  if (!/\d|nil|no fee|free|exempt/i.test(value)) return;
-  const tokens = label
+  if (!/\d|nil|no fee|free|exempt/i.test(english(value))) return;
+  const tokens = english(label)
     .toLowerCase()
     .replace(/\b(?:for|all|candidates?|category|categories)\b/g, ' ')
     .split(/[/,&]|\band\b/)
@@ -115,6 +118,9 @@ export function applyAges(record: Notification, lines: string[]): void {
     addEvidence(record, 'ageLimit', record.ageLimit.criteria.join(' | '));
 }
 
+export const FEE_COLUMN =
+  /^(?:gen(?:eral)?|ur|unreserved|obc|ews|sc|st|sc\s*\/\s*st|female|women|ph|pwb?d)$/;
+
 const VACANCY_COLUMNS = [
   ['general', /^(?:general|gen|ur)$/],
   ['obc', /^obc$/],
@@ -133,7 +139,8 @@ export function applyVacancyTable(record: Notification, header: string[], rows: 
   for (const cells of rows) {
     const post = cells[0];
     // A spanning or summary row would shift or double the numbers.
-    if (!post || cells.length !== header.length || /^(?:grand )?total$/i.test(post)) continue;
+    if (!post || cells.length !== header.length || /^(?:grand )?total$/i.test(english(post)))
+      continue;
     const row: Notification['vacancies'][number] = {
       post,
       total: null,

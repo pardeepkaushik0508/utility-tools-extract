@@ -539,24 +539,27 @@ export class Store {
 
   /**
    * Takes the most urgent job that may run now and hides it for `leaseMs`. If this process dies,
-   * the job becomes visible again by itself.
+   * the job becomes visible again by itself, later each time: a document that crashes the process
+   * must not use up the request budget.
    */
   claim(leaseMs: number, aiReady: boolean, mayFetch = true): Promise<Job | undefined> {
     return this.#exclusive(async () => {
       const now = Date.now();
       return this.#get<Job>(
         `WITH next AS (
-           SELECT * FROM jobs WHERE not_before <= $1 AND (
+           SELECT * FROM jobs WHERE not_before <= $1::bigint AND (
              (kind = 'AI' AND $2) OR (kind <> 'AI' AND ($3 OR ($4 AND reason = ANY($5)))))
            ORDER BY priority::bigint * ${AGING_MS} + enqueued_at, key COLLATE "C" LIMIT 1),
-         hidden AS (UPDATE jobs SET not_before = $6 WHERE key IN (SELECT key FROM next))
+         hidden AS (UPDATE jobs SET attempts = attempts + 1,
+           not_before = least($1 + $6::bigint * (4 ^ least(attempts, 9))::bigint, $1 + ${DAY_MS})
+           WHERE key IN (SELECT key FROM next))
          SELECT ${JOB} FROM next`,
         now,
         aiReady,
         mayFetch && (await this.#freeAt(false, now)) <= now,
         mayFetch && (await this.#freeAt(true, now)) <= now,
         URGENT_REASONS,
-        now + leaseMs,
+        leaseMs,
       );
     });
   }

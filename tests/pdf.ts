@@ -21,3 +21,13 @@ export async function makePdf(pages: (string | string[])[][], encrypted = false)
   }
   return Buffer.from(await pdf.save({ useObjectStreams: false }));
 }
+
+/** A scan: each page is only a picture. */
+export async function makeScan(...pngs: Buffer[]): Promise<Buffer> {
+  const pdf = await PDFDocument.create();
+  for (const png of pngs) {
+    const image = await pdf.embedPng(png);
+    pdf.addPage([595, 842]).drawImage(image, { x: 0, y: 0, width: 595, height: 842 });
+  }
+  return Buffer.from(await pdf.save());
+}

@@ -10,6 +10,7 @@ import {
   type Notification,
 } from '../validators/notification.schema.ts';
 import { parseDate } from './date.extractor.ts';
+import { english } from './hindi.ts';
 import { clean, isOfficialUrl } from './html.ts';
 
 export interface Draft {
@@ -139,12 +140,13 @@ export function setFee(
   field: (typeof FEE_FIELDS)[number],
   raw: string,
 ): void {
-  const amounts = [...raw.matchAll(/\d[\d,]*/g)].map((m) => Number(m[0].replaceAll(',', '')));
+  const text = english(raw);
+  const amounts = [...text.matchAll(/\d[\d,]*/g)].map((m) => Number(m[0].replaceAll(',', '')));
   const value = {
     amount:
       amounts.length === 1
         ? amounts[0]!
-        : /^\W*(nil|no fee|free|exempted)\W*$/i.test(raw)
+        : /^\W*(nil|no fee|free|exempted)\W*$/i.test(text)
           ? 0
           : null,
     currency: 'INR' as const,

@@ -140,12 +140,15 @@ export class HttpService {
 
   /** Documents are kept as text, which is all that is used of them. */
   async #pdfToText(bytes: Buffer): Promise<string> {
-    const { MAX_PDF_PAGES, PDF_TIMEOUT_MS, PDF_MEMORY_MB } = this.#env;
+    const { MAX_PDF_PAGES, PDF_TIMEOUT_MS, PDF_MEMORY_MB, OCR_MAX_PAGES, OCR_TIMEOUT_MS } =
+      this.#env;
     const pdf = await this.#store.timings.time('pdf', () =>
       readPdf(bytes, {
         maxPages: MAX_PDF_PAGES,
         timeoutMs: PDF_TIMEOUT_MS,
         memoryMb: PDF_MEMORY_MB,
+        ocrPages: OCR_MAX_PAGES,
+        ocrTimeoutMs: OCR_TIMEOUT_MS,
       }),
     );
     return JSON.stringify(pdf);

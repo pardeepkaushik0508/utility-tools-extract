@@ -3,7 +3,13 @@ import { readPdf } from '../../src/extractors/pdf.extractor.ts';
 import { body, fixture, setup } from '../helpers.ts';
 import { makePdf } from '../pdf.ts';
 
-const limits = { maxPages: 60, timeoutMs: 20_000, memoryMb: 160 };
+const limits = {
+  maxPages: 60,
+  timeoutMs: 20_000,
+  memoryMb: 160,
+  ocrPages: 0,
+  ocrTimeoutMs: 60_000,
+};
 const FEED = '/rss-feed/';
 const FILE = '/uploads/2099/01/Advt-16.pdf';
 const PDF = { headers: { 'content-type': 'application/pdf' } };

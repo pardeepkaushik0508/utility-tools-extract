@@ -1,4 +1,5 @@
 import type { DateValue } from '../validators/notification.schema.ts';
+import { english } from './hindi.ts';
 import { clean } from './html.ts';
 
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
@@ -39,10 +40,10 @@ export function parseDate(input: string): DateValue | null {
     endDate: null,
     dateTime: null,
     raw,
-    tentative: /tentative|expected|likely|proposed|provisional|approx/i.test(raw),
+    tentative: /tentative|expected|likely|proposed|provisional|approx|संभावित|सम्भावित/i.test(raw),
   };
 
-  const text = raw
+  const text = english(raw)
     .replace(/[–—−]/g, '-')
     .replace(/\s+to\s+/gi, ' - ')
     // "09 - 15 September 2026" and "30 April - 2 May 2026": complete the first half.

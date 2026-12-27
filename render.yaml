@@ -32,12 +32,20 @@ services:
           property: connectionString
       - key: LOG_LEVEL
         value: info
+      # Contacts only sources without a restriction, and those listed in PERMISSION_CONFIRMED_SOURCES.
       - key: ENABLE_OFFICIAL_SOURCES
-        value: 'false'
+        value: 'true'
       - key: ENABLE_SECONDARY_SOURCES
         value: 'false'
       # Prompted for in the dashboard; never stored in this file.
       - key: API_KEY
+        sync: false
+      # AI is optional. The first ones with a key are asked first; Anthropic is the last resort.
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
         sync: false
       - key: ANTHROPIC_API_KEY
         sync: false

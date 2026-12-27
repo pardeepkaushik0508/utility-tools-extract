@@ -1,3 +1,4 @@
+import { readdir } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import { createPool, migrate } from '../../src/services/database.ts';
 import { DAY_MS, Store } from '../../src/services/store.service.ts';
@@ -18,7 +19,8 @@ describe('migrations', () => {
   it('run once, also when two servers start together', async () => {
     const db = await emptyDatabase(newDatabase());
     const runs = await Promise.all([migrate(db), migrate(db)]);
-    expect(runs.map((r) => r.length).sort()).toEqual([0, 1]);
+    const files = await readdir(new URL('../../migrations/', import.meta.url));
+    expect(runs.map((r) => r.length).sort()).toEqual([0, files.length]);
     expect(await migrate(db)).toEqual([]);
     await db.end();
   });

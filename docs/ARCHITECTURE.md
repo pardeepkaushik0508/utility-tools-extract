@@ -8,7 +8,7 @@ request → request id → security headers → authentication → rate limit �
             → adapter (parse) → finalize (validate, fingerprint, status)
         → JSON
 
-signal, missing details, close deadline → job queue → Scheduler → the same path → AI (saved text only)
+timer, signal, missing details, close deadline → job queue → Scheduler → the same path → AI (saved text only)
 
 record saved ─(same transaction)→ delivery queue → second Scheduler → signed POST → UtilityTools
 ```
@@ -19,7 +19,7 @@ record saved ─(same transaction)→ delivery queue → second Scheduler → si
 | `migrations` | Database tables, one SQL file per step |
 | `integrations/utilitytools` | The receiving side, to be copied into UtilityTools |
 | `src/security` | Credential check, outbound URL guard, DNS/address guard, delivery signature |
-| `src/services` | HTTP client, extraction, PostgreSQL store (budget, pages, records, queue), scheduler, delivery, AI, health, duplicate detection |
+| `src/services` | HTTP client, extraction, store (budget, pages, records, queue), scheduler, delivery, AI, health, duplicate detection |
 | `src/adapters` | One parser per source; pure functions, no network |
 | `src/extractors` | Shared HTML, PDF, date, record and detail parsing; `finalize.ts` validates |
 | `src/validators` | Zod schemas for requests and for every record leaving the service |
@@ -27,9 +27,9 @@ record saved ─(same transaction)→ delivery queue → second Scheduler → si
 
 ## Decisions
 
-**Requests need a reason.** There is no polling interval. The scheduler wakes when work is queued, a postponed job becomes eligible, a request slot frees up, or a deadline is due. A request is sent only for the reasons listed in `src/services/store.service.ts`, and the reason is stored with it.
+**Requests need a reason.** The scheduler wakes when work is queued, a postponed job becomes eligible, a request slot frees up, a deadline is due, or a listing has not been looked at for `REFRESH_INTERVAL_HOURS`. That interval grows with the number of listings, so that they use at most half of the budget. Sources are contacted only within `OPERATING_HOURS` (India time). A request is sent only for the reasons listed in `src/services/store.service.ts`, and the reason is stored with it.
 
-**The budget is a ledger.** Each request, redirect and retry inserts a row in an exclusive transaction before it is sent. The limit counts rows younger than 24 hours, so nothing resets at midnight or on restart, and all servers on one database share the limit. If the store fails, no request is sent. AI calls go to Anthropic, not to a source, and are counted separately.
+**The budget is a ledger.** Each request, redirect and retry inserts a row in an exclusive transaction before it is sent. The limit counts rows younger than 24 hours, so nothing resets at midnight or on restart, and all servers on one database share the limit. If the store fails, no request is sent. AI calls go to the AI providers, not to a source, and are counted separately.
 
 **Priorities age.** Order: close deadline (within 3 days), results, admit cards, corrections, recruitment, answer keys, admissions, other categories, older gaps. Every 6 hours of waiting is worth one level, so nothing waits for ever. A job is leased while it runs and returns by itself if the process dies.
 
@@ -57,10 +57,11 @@ record saved ─(same transaction)→ delivery queue → second Scheduler → si
 
 ## What is stored
 
-PostgreSQL (`DATABASE_URL`): request ledger, history and finished deliveries (30 days), saved pages and document texts (`CACHE_MAX_ENTRIES`), the newest 20,000 records, the queue, a copy of the source registry with health, counters and AI answers. API rate limits and some counters are in memory. Nothing is written to the local disk.
+In the database (`DATABASE_URL`): request ledger, history and finished deliveries (30 days), saved pages and document texts (`CACHE_MAX_ENTRIES`), the newest 20,000 records, the queue, a copy of the source registry with health, counters and AI answers. API rate limits and some counters are in memory.
 
+- `postgresql://…` works for any number of instances. `sqlite:/path/file.db` is for one instance with a persistent disk; it uses the same queries and migrations, translated in `src/services/sqlite.ts`. On Render the service refuses a file that is not on a mounted disk.
 - If the database is lost, the request history is forgotten and the budget starts empty.
-- To change the tables, add a file such as `migrations/002_name.sql`. Applied files are never edited. Files are applied in order, in one transaction.
+- To change the tables, add a file such as `migrations/002_name.sql`. Applied files are never edited. Files are applied in order, in one transaction, and must also run on SQLite (the tests check this).
 - Permanent history and publishing belong to the UtilityTools database.
 
 ## Adding a source

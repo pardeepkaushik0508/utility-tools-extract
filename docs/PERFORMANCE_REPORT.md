@@ -1,6 +1,6 @@
 # Performance
 
-Measured 27 December 2026. Network time to sources is not included, because no source was contacted.
+Measured 27 December 2026. Network time to sources is not included, except under "Live".
 
 ## On limits like Render's smallest paid plans
 
@@ -26,7 +26,11 @@ The slow 5% are pauses imposed by the CPU limit. The first `/extract` after a st
 
 A new listing took 41 ms of our own time on a developer computer. The 5 s target for listings therefore depends on the source: **NOT TESTED** live.
 
-## Before and after
+## Live
+
+Measured against Goa SSC, whose policy allows it, with 8 requests: from the signal to the last delivery took 25 s, of which most is the deliberate 3 s between requests and one killed process. 78 records were delivered.
+
+## SQLite and PostgreSQL
 
 Same computer, same fixture, medians of 12:
 
@@ -36,7 +40,7 @@ Same computer, same fixture, medians of 12:
 | Listing from a saved page | 7 ms | 13 ms |
 | Stored records | 5 ms | 6 ms |
 
-PostgreSQL is slower by some milliseconds, because each step is a round trip to a server. That is the price of state that survives redeploys.
+Both can be used. PostgreSQL is slower by some milliseconds, because each step is a round trip to a server. That is the price of state that survives redeploys.
 
 ## Requests
 

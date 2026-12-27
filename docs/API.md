@@ -127,6 +127,9 @@ All are valid identifiers, but only some have a source today; `GET /categories` 
 |---|---|
 | `upsc` | latest_jobs, exam_notifications (details), results, answer_keys |
 | `hssc` | latest_jobs, results, notifications |
+| `gssc` | latest_jobs, recruitment, results, notifications, syllabus, corrections, merit_lists, exam_dates, document_verification, job_updates |
+| `mcc` | counselling |
+| `nsp` | scholarships |
 | `sarkariresult-com-cm` | latest_jobs, results, admit_cards, answer_keys, admissions, syllabus (all with details) |
 
 ## Record

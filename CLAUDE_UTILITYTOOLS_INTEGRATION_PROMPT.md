@@ -1,3 +1,5 @@
+> **Superseded.** The integration exists on the UtilityTools branch `feature/data-extract-integration`; see [docs/UTILITYTOOLS_INTEGRATION.md](docs/UTILITYTOOLS_INTEGRATION.md). Kept for reference only.
+
 # Task: connect UtilityTools to the utilitytools-data-extract API
 
 Paste everything below into Claude Code, opened in the **UtilityTools** repository.

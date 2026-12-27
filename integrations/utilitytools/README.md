@@ -1,17 +1,19 @@
 # Receiver for UtilityTools
 
-Receives records from utilitytools-data-extract and puts them into the existing Government Jobs pipeline. It never publishes: new records wait as `verified` or `needs_review` for an admin. No dependency is added.
+Signals utilitytools-data-extract when to look at its sources, receives its signed records, and puts them into the existing Government Jobs pipeline. With the portal's auto-publish on, complete official records go live by themselves; the rest waits for an admin. No dependency is added.
 
-## Install
+All of this is already applied on the UtilityTools branch `feature/data-extract-integration`, together with the settings, the admin endpoints and a repair of the date shift in `resolveException`. **Merge that branch rather than copying by hand.** The files here are copies of it.
 
-1. Copy the files:
+## Set up
+
+1. Merge the branch, or copy the files:
 
    | File | To |
    |---|---|
-   | `extractIngest.cjs`, `extractIngestStore.cjs` | `server/services/govJobs/` |
-   | `govExtractIngest.test.js` | `tests/api/` |
+   | `extractIngest.cjs`, `extractIngestStore.cjs`, `extractSignals.cjs` | `server/services/govJobs/` |
+   | `govExtractIngest.test.js`, `govExtractSignals.test.js` | `tests/api/` |
 
-2. In `server/app.js`, directly **above** `app.use(express.json({ limit: '2mb' }))` (the signature covers the raw bytes):
+2. Without the branch: in `server/app.js`, directly **above** `app.use(express.json({ limit: '2mb' }))` (the signature covers the raw bytes):
 
    ```js
    app.use(
@@ -25,6 +27,8 @@ Receives records from utilitytools-data-extract and puts them into the existing 
    );
    ```
 
+   and in the minute tick of `server/services/govJobs/worker.js`, where automation is on: `await signals.signalWhenDue()`.
+
 3. Create two different secrets with `npm run generate-secret` in utilitytools-data-extract, and set:
 
    | UtilityTools | utilitytools-data-extract |
@@ -32,30 +36,54 @@ Receives records from utilitytools-data-extract and puts them into the existing 
    | `DATA_EXTRACT_API_KEY` | `DELIVERY_API_KEY`, same value |
    | `DATA_EXTRACT_SIGNING_SECRET` | `DELIVERY_SIGNING_SECRET`, same value |
    | | `DELIVERY_URL=https://utilitytools.in/api/integrations/data-extract` |
+   | `DATA_EXTRACT_SERVICE_KEY` | `API_KEY`, same value |
+   | `DATA_EXTRACT_URL` = the address of the service, `https://…` | |
+   | `DATA_EXTRACT_SIGNAL_HOURS=6` | |
 
-   Without the first two, the endpoint answers 404.
+   Without the first two, the endpoint answers 404. Without the service key and address, no signals are sent; the service then works by its own timer.
 
-4. Run `node --test tests/api/govExtractIngest.test.js`.
+4. Run `node --test tests/api/govExtractIngest.test.js tests/api/govExtractSignals.test.js`.
+5. In the admin panel, switch on **Automation** (signals), and **Auto publish** once the first records look right.
 
-Two collections are created on first use: `GovExtractDeliveries` (answers already given, removed after 30 days) and `GovExtracts` (the last version received of each record). To uninstall, remove the lines from `app.js`; posts stay.
+Three collections are created on first use: `GovExtractState` (when the next signal is due), `GovExtractDeliveries` (answers already given, removed after 30 days) and `GovExtracts` (the last version received of each record). To uninstall, remove the lines from `app.js`; posts stay.
 
 The path in `DELIVERY_URL` is part of the signature. A proxy that rewrites the path makes every request fail with `BAD_SIGNATURE`.
+
+## Signals
+
+The worker sends one signal per enabled source every `DATA_EXTRACT_SIGNAL_HOURS`, within the portal's active hours. The due time is in the database, so several servers or a restart send it once. After a failure it tries again in 15 minutes. A lost signal costs nothing: the service also looks by itself. A repeated one starts nothing twice.
+
+| Admin endpoint | Does |
+|---|---|
+| `GET /api/admin/gov-jobs/data-extract` | Last and next signal, last error |
+| `POST /api/admin/gov-jobs/data-extract/signal`, optionally `{"sourceId":"gssc"}` | Signals now |
+
+## When a record is published
+
+All of these must hold:
+
+- **Auto publish** is on, for the portal and for the source.
+- The record comes from an official source and has no conflict.
+- The service calls it complete (`PENDING_VERIFICATION`). For results, answer keys, admit cards and syllabi, a row of the official list with its document is enough.
+- The portal's own publish checks pass, and no exception is open.
+- No admin has rejected, withdrawn or unpublished the post.
+
+Everything else becomes `needs_review` with its reasons, or stays `verified` until its details arrive. Values read by recognition or by AI always wait. The Hindi article of a published post is then written by the existing blog pipeline.
 
 ## What it does with a record
 
 | Case | Result |
 |---|---|
-| New | `CREATED`: a post through `pipeline.ingest` with auto-publish off, or an update of the post the pipeline recognises as the same notice |
+| New | `CREATED`: a post through `pipeline.ingest`, or an update of the post the pipeline recognises as the same notice |
 | Changed | `UPDATED`: empty fields are filled, and fields still showing the service's earlier value follow it |
 | Changed, but an admin edited that field | The admin's value stays; the difference is added to the post's open `exceptions` |
-| Changed, and the post is published | Nothing public changes; every difference becomes an open exception |
+| Changed, and the post is published | If the record may be published by itself, the post follows it. Otherwise nothing public changes and every difference becomes an open exception |
+| New, with the headline of another notice but its own document | A separate post; the name of the document is added to the title |
 | Same version, or a repeated delivery | Nothing changes |
 | Older version, or only a headline after details | `IGNORED` |
 | Conflict, warning status or unofficial source | The post waits as `needs_review`; contradicted fields stay empty |
 
 Contradicted and tentative values are never written.
-
-**Known problem in UtilityTools** (found on 27 December 2026, not caused by this code): accepting a date exception in the admin panel moves the post's other dates one day earlier. The cause is in `resolveException` in `aggregate.js`. Fix it before accepting date exceptions.
 
 ## Contract
 

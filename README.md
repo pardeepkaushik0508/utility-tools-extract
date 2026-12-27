@@ -1,22 +1,22 @@
 # utilitytools-data-extract
 
-A small API that reads approved public government notification pages and returns clean, validated JSON. UtilityTools calls it from its server; this service publishes nothing.
+A small API that reads approved public government notification pages and returns clean, validated JSON. It works by itself: it looks at its sources, reads new notices and sends them, signed, to UtilityTools, which decides what is published.
 
 - **Off by default.** No source is contacted until you enable it.
 - **Never guesses.** Unclear or contradictory facts are returned as `null` with the original text kept.
-- **Frugal.** At most 40 external requests in any 24 hours, sent only for a recorded reason. Saved pages, records and the request history are kept in PostgreSQL and survive restarts and redeploys.
+- **Frugal.** At most 40 external requests in any 24 hours, sent only for a recorded reason. Saved pages, records and the request history are kept in PostgreSQL, or in one SQLite file, and survive restarts and redeploys.
 - **Closed.** Callers choose a source id and a category, never a URL.
 
 ## Quick start
 
-Needs Node.js 24 and PostgreSQL 14 or later. Commands are the same in PowerShell and Linux unless shown.
+Needs Node.js 24. PostgreSQL 14 or later is needed for the tests and for any host without a persistent disk. Commands are the same in PowerShell and Linux unless shown.
 
 ```
 npm ci
 npm run generate-secret
 ```
 
-Copy `.env.example` to `.env` (`Copy-Item .env.example .env` or `cp .env.example .env`), then paste the generated value after `API_KEY=` and set `DATABASE_URL` to an empty database.
+Copy `.env.example` to `.env` (`Copy-Item .env.example .env` or `cp .env.example .env`), then paste the generated value after `API_KEY=` and set `DATABASE_URL` to an empty database (`postgresql://…`) or to a file (`sqlite:` and its full path).
 
 ```
 npm run verify-config
@@ -29,14 +29,16 @@ In a second terminal:
 npm run test:api
 ```
 
-To try live extraction, set `ENABLE_OFFICIAL_SOURCES=true` and `PERMISSION_CONFIRMED_SOURCES=upsc` in `.env` once you hold permission, restart, and run `npm run test:api -- --live upsc`.
+To try live extraction, set `ENABLE_OFFICIAL_SOURCES=true` in `.env`, restart, and run `npm run test:api -- --live gssc`.
 
 ## Sources
 
 | Source | State |
 |---|---|
+| Goa Staff Selection Commission (`gssc`) | Implemented; its policy allows reuse with acknowledgement |
 | UPSC (`upsc`) | Implemented; **confirm permission first** |
 | HSSC (`hssc`) | Implemented; **needs written permission first** |
+| Medical Counselling Committee (`mcc`), National Scholarship Portal (`nsp`) | Implemented; **need permission first** |
 | SarkariResult.com.cm (`sarkariresult-com-cm`) | Implemented; **needs permission first** |
 | SSC, NTA | Registered only; no adapter |
 | SarkariResult.com | Blocked: it refused access |
@@ -50,7 +52,7 @@ Reasons and evidence: [docs/SOURCE_REVIEW.md](docs/SOURCE_REVIEW.md).
 | `npm run dev` | Development server with reload |
 | `npm run build`, `npm start` | Compile to `dist/`, run it |
 | `npm run verify` | Type-check, lint, all tests, build |
-| `npm test`, `test:unit`, `test:integration`, `test:security`, `test:coverage` | Tests (never touch the internet; they start their own temporary PostgreSQL) |
+| `npm test`, `test:unit`, `test:integration`, `test:security`, `test:coverage` | Tests (never touch the internet; they start their own temporary PostgreSQL, and repeat what uses the database on SQLite) |
 | `npm run migrate` | Create or update the tables (the server also does this at start) |
 | `npm run lint`, `typecheck`, `format` | Code checks |
 | `npm run generate-secret` | Print a new API key |
@@ -68,7 +70,6 @@ Reasons and evidence: [docs/SOURCE_REVIEW.md](docs/SOURCE_REVIEW.md).
 - [UtilityTools integration](docs/UTILITYTOOLS_INTEGRATION.md)
 - [Receiver for UtilityTools](integrations/utilitytools/README.md)
 - [Troubleshooting](docs/TROUBLESHOOTING.md)
-- [Prompt for integrating the main application](CLAUDE_UTILITYTOOLS_INTEGRATION_PROMPT.md)
 
 Reports:
 

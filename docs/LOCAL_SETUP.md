@@ -8,7 +8,7 @@ Install Node.js 24 (`node -v` should print `v24…`), then in the project folder
 npm ci
 ```
 
-Install PostgreSQL 14 or later and create an empty database, for example with `createdb -U postgres data_extract`.
+Install PostgreSQL 14 or later and create an empty database, for example with `createdb -U postgres data_extract`. To only run the service, a SQLite file does as well.
 
 ## 2. Configure
 
@@ -28,7 +28,7 @@ npm run generate-secret
 nano .env
 ```
 
-Paste the generated value after `API_KEY=` and set `DATABASE_URL`, for example `postgresql://postgres:PASSWORD@localhost:5432/data_extract`. `.env` is git-ignored. Then:
+Paste the generated value after `API_KEY=` and set `DATABASE_URL`, for example `postgresql://postgres:PASSWORD@localhost:5432/data_extract` or `sqlite:D:/data/extract.db`. `.env` is git-ignored. Then:
 
 ```
 npm run verify-config
@@ -79,6 +79,12 @@ npm start
 docker build -t utilitytools-data-extract .
 docker run --rm --env-file .env utilitytools-data-extract node dist/migrate.js
 docker run --rm -p 10000:10000 --env-file .env --read-only --cap-drop ALL --security-opt no-new-privileges utilitytools-data-extract
+```
+
+With SQLite, one container and a volume are enough, and the migration step is not needed:
+
+```
+docker run -d --restart unless-stopped -p 127.0.0.1:10000:10000 --env-file .env -e DATABASE_URL=sqlite:/data/extract.db -v extract-data:/data utilitytools-data-extract
 ```
 
 Inside a container, `localhost` is the container. To reach PostgreSQL on your computer with Docker Desktop, use `host.docker.internal` in `DATABASE_URL`.

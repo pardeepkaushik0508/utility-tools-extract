@@ -4,25 +4,29 @@ Reviewed 27 December 2026 with a handful of spaced requests per site. A page ans
 
 | Source | Reachable | Policy found | Decision |
 |---|---|---|---|
+| `gssc` gssc.goa.gov.in | Yes | Copyright policy: free reproduction in any format without specific permission, if accurate and the source is prominently acknowledged | Adapter ready; **may be used** |
 | `upsc` www.upsc.gov.in | Yes | RSS feed offered. No `robots.txt` (404 page). The first review found no terms page, but a later web search shows one at `/website-policies/`; its reuse terms have not been read, and a request for it was answered HTTP 403 | Adapter ready; **permission required** |
 | `hssc` www.hssc.gov.in | Yes | `robots.txt` allows all. Copyright policy: reproduction is free "after taking proper permission by sending a mail to us", accurately and with the source acknowledged | Adapter ready; **permission required** |
+| `mcc` mcc.nic.in | Yes | Copyright policy: reproduction only after proper permission | Adapter ready; **permission required** |
+| `nsp` scholarships.gov.in | Yes | Copyright policy: no partial or full reproduction without due permission | Adapter ready; **permission required** |
 | `sarkariresult-com-cm` | Yes | `robots.txt` allows all. No reuse licence. Its disclaimer denies any official link and any guarantee of accuracy | Adapter ready; **permission required** |
 | `ssc` ssc.gov.in | Yes | No `robots.txt` | No adapter: the HTML is an empty application shell and no public API is documented |
 | `nta` nta.ac.in | Yes | No `robots.txt`; no policy found on the home page | No adapter: large (764 KB) page, policy unclear |
 | `sarkariresult-com` | Not contacted | Earlier tests: HTTP 403 | Blocked in code; cannot be enabled by configuration |
 
-The Phase 2 work contacted no source. All of them stay off until permission is recorded here.
+Only `gssc` was used for live tests. All others stay off until permission is recorded here.
 
-Since then the adapters may also fetch notices as PDFs: UPSC from `/uploads/<year>/<month>/`, HSSC from `/file/`. Permission has to cover this.
+The adapters may also fetch notices as PDFs: UPSC from `/uploads/<year>/<month>/`, HSSC from `/file/`. Permission has to cover this.
 
-Categories without any reviewed source: `recruitment`, `exam_dates`, `corrections`, `merit_lists`, `counselling`, `document_verification`, `job_updates`, `scholarships`, `government_schemes`.
+No source yet: `government_schemes`. The myScheme portal allows reuse, but no listing was found that can be read without running its application.
 
 ## Enabling
 
 | To enable | Set |
 |---|---|
+| Goa SSC | `ENABLE_OFFICIAL_SOURCES=true` |
 | UPSC | `ENABLE_OFFICIAL_SOURCES=true` and `PERMISSION_CONFIRMED_SOURCES=upsc` |
-| HSSC | `ENABLE_OFFICIAL_SOURCES=true` and `PERMISSION_CONFIRMED_SOURCES=hssc` |
+| HSSC | `ENABLE_OFFICIAL_SOURCES=true` and `PERMISSION_CONFIRMED_SOURCES=hssc` (the same for `mcc`, `nsp`) |
 | SarkariResult.com.cm | `ENABLE_SECONDARY_SOURCES=true` and `PERMISSION_CONFIRMED_SOURCES=sarkariresult-com-cm` |
 
 Add an id to `PERMISSION_CONFIRMED_SOURCES` only when you hold written permission. Separate several with commas.
@@ -30,6 +34,11 @@ Add an id to `PERMISSION_CONFIRMED_SOURCES` only when you hold written permissio
 Before enabling UPSC, read its website policies page in a browser and, if reuse needs permission, write to them. Do not use the UPSC name or emblem in a way that suggests a connection. Set `HTTP_USER_AGENT` to something with a contact address so site owners can reach you.
 
 ## Observations that shaped the parsers
+
+**Goa SSC**
+- Its home page and three listing pages serve ten categories; pages are shared, so one request serves several.
+- Advertisement titles only name a number. UtilityTools builds a readable title from the posts.
+- Published posts must show the source prominently: that is the condition of its policy.
 
 **UPSC**
 - The feed repeats every item as an empty stub dated 1970. Stubs are skipped and counted in `skippedRows`.

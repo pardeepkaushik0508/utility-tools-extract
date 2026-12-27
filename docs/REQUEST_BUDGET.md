@@ -5,6 +5,7 @@ At most **40 requests to sources in any 24 hours**, one at a time. The service d
 ## Rules
 
 - The window rolls. Nothing resets at midnight, on restart or on deploy.
+- So no calendar day in India (Asia/Kolkata) can ever hold more than 40 either. `indiaDay` in `GET /api/v1/budget` counts the current one. A reset at midnight would allow 80 requests within a few minutes around it.
 - Every request is a row in the `requests` table, written before anything is sent. First requests, redirects, retries, failures, PDFs and source tests all count. AI calls and deliveries go to other services and do not.
 - Two requests are kept for close deadlines and administrators (`RESERVED_REQUESTS`).
 - Checking and reserving happen in one transaction under one lock, so several processes or servers on one database share the limit.
@@ -31,6 +32,7 @@ At most **40 requests to sources in any 24 hours**, one at a time. The service d
 | Request 41 is refused before it reaches the network | PASS |
 | Midnight and restarts change nothing | PASS |
 | Four processes together are granted exactly 40 | PASS |
+| 23:59 and 00:30 India time share one limit | PASS |
 | Count survives a killed and a replaced container | PASS: 5 recorded, 5 after each |
 | Database away: 503, nothing sent | PASS |
 | Redirects, retries, failures count | PASS |

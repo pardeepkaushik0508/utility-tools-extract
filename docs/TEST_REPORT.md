@@ -1,78 +1,80 @@
 # Test report
 
-Run on 27 December 2026: Windows 11, Node.js 24.20.0.
+Run on 27 December 2026: Windows 11, Node.js 24.20.0, PostgreSQL 17 and 18, Docker.
 
-## Automated tests (mocked network, synthetic fixtures)
+## This service
 
-| Test | Total | Passed | Failed | Skipped |
-|---|---|---|---|---|
-| Unit | 49 | 49 | 0 | 0 |
-| Integration | 57 | 57 | 0 | 0 |
-| Security | 100 | 100 | 0 | 0 |
-| **All** | **206** | **206** | **0** | **0** |
+Mocked network and stored fixtures; nothing contacts the internet.
 
-Coverage: 95.80% of lines, 84.96% of branches.
-
-### Request budget and scheduling
-
-| Requirement | Test |
-|---|---|
-| Request 41 is refused | PASS: 40 reach the mocked source, the next does not |
-| Restart and midnight do not reset the count | PASS; also checked on the built server, killed and restarted with 40 requests recorded |
-| Several workers share the limit | PASS: four processes on one file were granted exactly 40 together |
-| Redirects, retries and failures count | PASS |
-| Duplicate fetching prevented; saved data needs no request | PASS, also after a restart |
-| 403 suspends the source, also after a restart | PASS |
-| 429 honours `Retry-After` | PASS, including a two-day pause |
-| Queued work survives restarts and low priorities are not starved | PASS |
-| Nothing is fabricated | PASS: AI facts without a matching quote on the page are dropped |
-
-Six protections were broken one at a time in scratch copies (budget check, quote check, duplicate check, priority aging, long `Retry-After`, stop after 403). Each change made at least one test fail.
-
-### Measured effect
-
-One simulated day of half-hourly `/sync` calls with details, UPSC fixtures, mocked network, no failures:
-
-| | Before | Now |
+| Tests | On PostgreSQL | Again on SQLite |
 |---|---|---|
-| External requests | 336 | 19 |
-| Median response | 33 ms | 17 ms |
+| Unit | 85 passed | — |
+| Integration | 143 passed | 143 passed |
+| Security | 107 passed | 107 passed |
+| **All** | **335 of 335** | **250 of 250** |
 
-Response times leave out real network time and the deliberate gaps between requests. Real sources list more items, so the first day will use more requests, up to the limit of 40.
+The 206 tests of the first phase are among them, adapted to asynchronous storage. Coverage: 95.5% of lines, 84.8% of branches.
 
-To check that the tests can fail, four protections were broken one at a time in a scratch copy (host check, DNS check, markup depth limit, stop after 403). Each change made at least one test fail.
+| Requirement | Result |
+|---|---|
+| Request 41 is refused; redirects, retries and failures count | PASS |
+| Midnight in India, restarts and four processes at once do not break the limit | PASS, on both databases |
+| Missed signals: the timer looks by itself. Repeated signals: one request per page | PASS |
+| Every adapter, including a changed page layout | PASS |
+| PDFs: Hindi and English, tables over several pages, many posts, scans, old fonts, damaged and oversized files | PASS |
+| AI fallback, daily limits, pauses across restarts, invented quotes, hidden instructions | PASS, stand-in servers |
+| Delivery: signature, repeats, outages, crash | PASS |
+
+## UtilityTools branch
+
+| Tests | Result |
+|---|---|
+| Unit | 238 of 238 |
+| API, except the receiver | All pass; 3 live download tests are skipped by design |
+| Receiver and signals, on a real MongoDB in memory | 19 of 19 |
+
+## End to end, with a real source
+
+The real UtilityTools server code and the built service ran as separate processes, connected over HTTPS with real signatures. The source was Goa SSC, whose policy allows reuse. The run was limited to 10 requests, 2 of them reserved.
+
+| Step | PostgreSQL | SQLite |
+|---|---|---|
+| One signal; a second one at once | Second sends nothing | Same |
+| Service killed after 3 requests | Count kept, work continued | Same |
+| Requests; pages fetched twice | 8; 0 | 8; 0 |
+| Deliveries accepted; failed | 78; 0 | 78; 0 |
+| Secrets in the log | None | None |
+
+The published job matches its official PDF: 32 posts, last date 5 January 2027, six fees, highest age 45. Looking at the records that waited showed two mistakes in the receiver: results with the same headline were merged, and a year guessed from a headline counted as a contradiction. Both are repaired and tested. The 77 records stored by the SQLite run were then replayed through the receiver, without new requests:
+
+| Records | Result |
+|---|---|
+| 47 results, 1 job | Published by themselves |
+| 3 "results" that are eligibility lists, 2 supplements to advertisements | Exception queue, with the reason |
+| 13 jobs, 11 notices | Waiting for their details, which the next days' requests bring |
+
+Only the address of the receiver was simulated: a test script led one made-up host name to the local server.
 
 ## Other checks
 
 | Check | Result |
 |---|---|
-| Type-check, lint, formatting | PASS |
-| Production build and start; `npm run test:api` | PASS, 10 of 10 checks |
-| Development server start | PASS |
-| Start without `API_KEY` | PASS: exits with code 1 and names the variable |
-| Render build command in a clean copy | PASS: no development packages remain |
-| `render.yaml` against Render's published schema | PASS |
-| Shutdown on `SIGTERM` | PARTIAL: handler ran and exited 0 when the event was emitted in-process; Windows cannot send the real signal |
-| API key in server logs | PASS: not found |
-| Client code in the integration guide | PASS: type-checked and run against the local server |
-| Docker image | **NOT TESTED**: the Docker engine was not running. CI builds the image |
-| GitHub Actions | **NOT TESTED**: only parsed; nothing has been pushed |
-| Render deployment | **NOT TESTED**: not authorised |
+| Type-check, lint, formatting, build | PASS |
+| Docker image: build, start, kill and restart with a volume | PASS |
+| SQLite outside a mounted disk on Render | PASS: refuses to start |
+| `render.yaml` against Render's published schema | PASS; a broken copy is rejected |
+| Real AI providers | **NOT TESTED**: no key was available |
+| GitHub Actions, Render, production UtilityTools | **NOT TESTED**: nothing was pushed or deployed |
 
-| AI extraction against the real Anthropic API | **NOT TESTED**: no key was available. Tests use a stand-in client |
-| Docker image and Render disk settings after this change | **NOT TESTED** |
+## Earlier live extraction
 
-## Live extraction (low volume, real sites)
-
-These results are from before request scheduling was added. No source was contacted while building it.
+From the first phase, before the sources that need permission were locked.
 
 | Source | Level | Result |
 |---|---|---|
 | UPSC | Live verified | 21 records: 2 advertisements, 9 examinations with details, 10 results; answer keys were genuinely empty. No failures. Repeat sync: 21 unchanged, from cache |
 | HSSC | Saved page only | Parsers were run on pages saved during the source review: 10 records from each of 3 listings. Not run through the service, because permission is needed |
 | SarkariResult.com.cm | Saved page only | Same: 6 listings and 1 article. Not run through the service |
-| SSC, NTA | Not implemented | — |
-| SarkariResult.com | Blocked | Not contacted |
 
 "Live verified" means the values were read as the page showed them. It does not mean anyone checked the facts against the official PDFs.
 

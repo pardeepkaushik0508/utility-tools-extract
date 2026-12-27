@@ -1,19 +1,19 @@
 # Data coverage
 
-**Today: no category has live data**, because no source has confirmed permission. The table shows what the adapters can read once permission exists. `GET /api/v1/coverage` shows the live state.
+`GET /api/v1/coverage` shows the live state. 16 of 17 categories have an adapter; 10 can be used today, all of them from one authority, Goa SSC. That is real data, but **not national coverage**: the large sources need their owners' permission.
 
-| Category | Official source | Secondary source | State |
+| Category | Usable now | After permission | State |
 |---|---|---|---|
-| `latest_jobs` | UPSC, HSSC | SarkariResult.com.cm | BLOCKED: permission |
-| `results` | UPSC, HSSC | SarkariResult.com.cm | BLOCKED: permission |
-| `answer_keys` | UPSC | SarkariResult.com.cm | BLOCKED: permission |
-| `exam_notifications` | UPSC | — | BLOCKED: permission |
-| `notifications` | HSSC | — | BLOCKED: permission |
-| `admit_cards`, `admissions`, `syllabus` | — | SarkariResult.com.cm | BLOCKED: permission |
-| `scholarships`, `government_schemes` | — | — | Not covered: no source |
-| `recruitment`, `exam_dates`, `corrections`, `merit_lists`, `counselling`, `document_verification`, `job_updates` | — | — | Not covered: no source |
-
-So 8 of 17 categories have an adapter, 5 of them from an official source.
+| `latest_jobs`, `results` | Goa SSC | UPSC, HSSC, SarkariResult.com.cm | Working |
+| `notifications` | Goa SSC | HSSC | Working |
+| `syllabus` | Goa SSC | SarkariResult.com.cm | Working |
+| `recruitment`, `exam_dates`, `corrections`, `merit_lists`, `document_verification`, `job_updates` | Goa SSC | — | Working |
+| `answer_keys` | — | UPSC, SarkariResult.com.cm | BLOCKED: permission |
+| `exam_notifications` | — | UPSC | BLOCKED: permission |
+| `admit_cards`, `admissions` | — | SarkariResult.com.cm | BLOCKED: permission |
+| `counselling` | — | MCC | BLOCKED: permission |
+| `scholarships` | — | NSP | BLOCKED: permission |
+| `government_schemes` | — | — | Not covered: no usable source |
 
 ## What 40 requests allow
 

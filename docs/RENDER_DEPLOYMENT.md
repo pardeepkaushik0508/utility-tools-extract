@@ -2,36 +2,36 @@
 
 Facts about Render were checked against its documentation on 27 December 2026. **This service has not been deployed yet.**
 
-## A paid plan is needed
+## Choose the storage
 
-The request budget, queue and source suspensions must survive restarts. Render's free plan has no persistent disk and loses all files on every restart, deploy and sleep, so `render.yaml` asks for the **Starter** plan with a 1 GB disk. **This costs money**; check the price Render shows before you apply it.
+The request budget must survive restarts and deploys. Render's free web service sleeps and keeps no files, and its free database is deleted after 30 days, so both options **cost money**. Check the price Render shows before you apply.
 
-To avoid the cost, run the Docker image on a server you already have, with a volume on `/data` (see [LOCAL_SETUP.md](LOCAL_SETUP.md)). Do not use the free plan with `STATE_FILE` on its temporary disk: every deploy would reset the 40-request limit.
+| | PostgreSQL (what `render.yaml` sets up) | SQLite |
+|---|---|---|
+| Needs | The `0.5c-512mb` web service and a `0.1c-256mb` database | The web service and a 1 GB disk |
+| Instances | Any number | One |
+| Deploys | Without interruption | Short interruption |
+| `DATABASE_URL` | Filled in by Render | `sqlite:/var/data/extract.db` |
 
-A service with a disk runs as one instance and is briefly unavailable during a deploy.
+For SQLite, mount the disk at `/var/data` and remove two parts of `render.yaml`: `databases`, and `preDeployCommand` (it cannot see the disk; the server creates the tables itself). Without a mounted disk the service refuses to start, because every deploy would reset the budget.
+
+It also runs on a server you already have, with Docker and a volume: see [LOCAL_SETUP.md](LOCAL_SETUP.md).
 
 ## 1. Put the code on GitHub
 
-Create an empty private repository named `utilitytools-data-extract` on GitHub (no README, licence or `.gitignore`). Then, in PowerShell or Linux:
+Create an empty private repository named `utilitytools-data-extract` on GitHub (no README, licence or `.gitignore`), merge the finished branch into `main`, then:
 
 ```
 git status
-git add .
-git status
-git commit -m "Initial release"
 git remote add origin https://github.com/YOUR-USER/utilitytools-data-extract.git
 git push -u origin main
 ```
 
-Check that the second `git status` does not list `.env`. Wait for the **CI** workflow to pass in the Actions tab.
+Check that `git status` does not list `.env`. Wait for the **CI** workflow to pass in the Actions tab.
 
-## 2. Create an API key
+## 2. Create the secrets
 
-```
-npm run generate-secret
-```
-
-Use a different key from your local one and keep it in a password manager.
+Run `npm run generate-secret` three times, for `API_KEY`, `DELIVERY_API_KEY` and `DELIVERY_SIGNING_SECRET`. They must differ from each other and from your local ones. Keep them in a password manager.
 
 ## 3a. Deploy with the Blueprint (recommended)
 
@@ -39,8 +39,9 @@ Use a different key from your local one and keep it in a password manager.
 2. Connect GitHub and allow access to this repository only.
 3. Select the repository and the `main` branch. Render reads `render.yaml`.
 4. Enter the key when asked for `API_KEY`.
-5. Enter `ANTHROPIC_API_KEY`, or leave it empty to run without AI.
-6. Check the plan and disk price shown, then apply.
+5. Enter the keys of the AI providers you use. All may stay empty; `ANTHROPIC_API_KEY` is never needed.
+6. Enter `DELIVERY_URL`, `DELIVERY_API_KEY` and `DELIVERY_SIGNING_SECRET`, or leave all three empty and add them once the receiver is live in UtilityTools.
+7. Check the prices shown, then apply.
 
 New commits deploy only after CI passes (`autoDeployTrigger: checksPass`).
 
@@ -55,10 +56,11 @@ New commits deploy only after CI passes (`autoDeployTrigger: checksPass`).
 | Runtime | Node |
 | Build command | `npm ci --include=dev && npm run build && npm prune --omit=dev` |
 | Start command | `node dist/server.js` |
-| Instance type | Starter, with a 1 GB disk mounted at `/var/data` |
+| Pre-deploy command | `node dist/migrate.js` (PostgreSQL only) |
+| Instance type | 0.5 CPU, 512 MB |
 | Health check path | `/health` |
 
-Environment variables: `NODE_ENV=production`, `TRUST_PROXY_HOPS=1`, `STATE_FILE=/var/data/state.db`, `API_KEY=<your key>`, and optionally `ANTHROPIC_API_KEY`. Do not set `PORT`; Render provides it. The Node version comes from `.node-version`.
+Environment variables: `NODE_ENV=production`, `TRUST_PROXY_HOPS=1`, `DATABASE_URL`, `API_KEY`, `ENABLE_OFFICIAL_SOURCES=true`, and the optional ones above. For PostgreSQL use the **internal** address of a database in the same region. Do not set `PORT`; Render provides it. The Node version comes from `.node-version`.
 
 ## 4. Verify
 
@@ -78,9 +80,11 @@ BASE_URL=https://YOUR-SERVICE.onrender.com API_KEY=YOUR-RENDER-KEY npm run test:
 
 These override `.env`. 
 
-## 5. Enable a source
+## 5. Sources
 
-Read [SOURCE_REVIEW.md](SOURCE_REVIEW.md), set `ENABLE_OFFICIAL_SOURCES=true` and `PERMISSION_CONFIRMED_SOURCES` under **Environment**, and save to redeploy. Then run `npm run test:api -- --live upsc`. If you deployed with the Blueprint, change the value in `render.yaml` too, or the next Blueprint sync will turn it off again.
+`render.yaml` switches official sources on. Only the one without a restriction, `gssc`, is then contacted, within the first minutes. To start without any, set `ENABLE_OFFICIAL_SOURCES=false` in `render.yaml` first.
+
+For another source, get permission ([SOURCE_REVIEW.md](SOURCE_REVIEW.md)) and add its id to `PERMISSION_CONFIRMED_SOURCES`, in `render.yaml` if you used the Blueprint.
 
 A source may treat Render's addresses differently from yours. If the result is `SOURCE_ACCESS_DENIED`, leave it off; do not look for a way around it.
 
@@ -90,7 +94,7 @@ Open the service's **Logs** page. Lines are JSON; search by `requestId`, `errorC
 
 ## Rollback
 
-On the service's **Deploys** page, press **Rollback** next to an earlier successful deploy. Render then **switches automatic deploys off**; fix the problem and turn them on again. The disk is not rolled back, so the request history is kept.
+On the service's **Deploys** page, press **Rollback** next to an earlier successful deploy. Render then **switches automatic deploys off**; fix the problem and turn them on again. The database is not rolled back, so the request history is kept.
 
 ## If a deploy fails
 
@@ -99,6 +103,7 @@ On the service's **Deploys** page, press **Rollback** next to an earlier success
 | `Invalid environment configuration` | The log names the variable. Usually `API_KEY` is missing |
 | `tsc: not found` | The build command lacks `--include=dev` |
 | Health check fails | The path must be `/health`; do not set `PORT` or `HOST` |
+| `is not on a persistent disk` | `DATABASE_URL` names a file outside a mounted disk |
 | Wrong Node version | Remove any `NODE_VERSION` variable |
 
 More in [TROUBLESHOOTING.md](TROUBLESHOOTING.md).

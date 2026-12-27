@@ -45,9 +45,9 @@ Contract and secret rotation: [integrations/utilitytools](../integrations/utilit
 
 ## AI
 
-- Page text is sent to the Anthropic API when `AI_EXTRACTION` is on and a key is set. It is public notification text; no credentials or caller data are included. The default model requires Anthropic's 30-day data retention.
+- Page text is sent to the AI providers that have a key, when `AI_EXTRACTION` is on. It is public notification text; no credentials or caller data are included. Free tiers may use what they receive to improve their models.
 - The text is passed as untrusted data. The model has no tools, its answer must match a schema, and no request is ever made because of it: links it names are only stored, and only on government domains. The text of official PDFs is sent too.
-- The API address is fixed in code, and the key is scrubbed from logs.
+- The API addresses are fixed in code, and the keys are scrubbed from logs.
 
 ## Limits
 

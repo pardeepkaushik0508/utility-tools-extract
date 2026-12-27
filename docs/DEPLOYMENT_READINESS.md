@@ -1,26 +1,23 @@
 # Deployment readiness
 
-**Verdict: PARTIAL.** The image and configuration are ready. Nothing was deployed, and no source may be used yet.
+**Verdict: ready to deploy, not deployed.** The complete flow was run on one computer with one real source. Render, GitHub and the UtilityTools production site were not touched.
 
 | Item | State | Evidence |
 |---|---|---|
-| Docker build | PASS | Built from a clean `npm ci` |
-| Runs with 0.5 CPU, 512 MB, read-only file system | PASS | 19 of 19 `test:api` checks |
-| Migration command | PASS | `node dist/migrate.js` in the image, on PostgreSQL 18; repeated and simultaneous runs are safe |
-| Health and readiness | PASS | Database stopped: `/health` 200, `/ready` 503; recovered without a restart |
-| Restart recovery | PASS | Killed container and new container kept budget and queue |
-| Graceful shutdown | PASS | `docker stop`: 0.4 s, exit code 0 |
-| Logs | PASS | JSON, no database address |
-| `render.yaml` | PARTIAL | Plan names and fields occur in Render's published schema; full validation NOT TESTED |
-| CI on GitHub | NOT TESTED | Nothing was pushed |
-| Render deployment | NOT TESTED | Needs approval, costs money |
-| Receiver in UtilityTools | PASS in a scratch copy, not installed | [integrations/utilitytools](../integrations/utilitytools/README.md) |
-| Live source | BLOCKED | Permission |
+| End to end, on PostgreSQL and on SQLite | PASS | [TEST_REPORT.md](TEST_REPORT.md): signal → live source → signed delivery → published posts, with a killed process in between |
+| Docker build | PASS | Built from a clean `npm ci`, 476 MB |
+| 0.5 CPU, 512 MB | PASS | 111 MB in normal work; 250 MB while recognising a scan |
+| Budget after a kill | PASS | Same count before and after, no page fetched twice |
+| Migration | PASS | Repeated and simultaneous runs are safe |
+| `render.yaml` | PASS | Valid against Render's published schema |
+| Receiver in UtilityTools | PASS in tests | Branch `feature/data-extract-integration`, not merged |
+| AI with real keys | NOT TESTED | No key was available |
+| CI on GitHub, Render | NOT TESTED | Nothing was pushed or deployed |
 
 ## Before going live
 
-1. Approve the monthly cost: [RENDER_DEPLOYMENT.md](RENDER_DEPLOYMENT.md).
-2. Merge `phase-2`, push, and let CI pass.
-3. Deploy with all sources off and run `npm run test:api`.
-4. Install the receiver in UtilityTools and set the shared secrets.
-5. Get permission for one source, enable it, and compare the first records with the official notices.
+1. Merge `production-completion` here and `feature/data-extract-integration` in UtilityTools. Push, and let CI pass.
+2. Approve the monthly cost: [RENDER_DEPLOYMENT.md](RENDER_DEPLOYMENT.md).
+3. Set the secrets on both sides: [the receiver](../integrations/utilitytools/README.md). Deploy UtilityTools first.
+4. In UtilityTools, leave auto-publish off for the first day and compare the waiting records with the official notices. Then switch it on.
+5. Ask for permission for the other sources; most categories depend on it: [DATA_COVERAGE.md](DATA_COVERAGE.md).

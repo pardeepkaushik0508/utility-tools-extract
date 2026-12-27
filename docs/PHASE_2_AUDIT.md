@@ -1,6 +1,6 @@
 # Phase 2 audit
 
-27 December 2026, branch `phase-2`. The state before is commit `d77aa73`.
+27 December 2026, branch `phase-2`. The state before is commit `d77aa73`. This describes the first part of the work; the later part (automatic scheduling, more sources, OCR, more AI providers, SQLite as a second choice, automatic publishing) is in [TEST_REPORT.md](TEST_REPORT.md) and [DEPLOYMENT_READINESS.md](DEPLOYMENT_READINESS.md).
 
 ## What was found, and what was done
 

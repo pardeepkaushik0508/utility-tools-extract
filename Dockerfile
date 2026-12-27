@@ -13,10 +13,7 @@ WORKDIR /app
 COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
-# The only writable place. Mount a volume here, or the request budget is lost with the container.
-RUN mkdir /data && chown node:node /data
-ENV STATE_FILE=/data/state.db
-VOLUME /data
+COPY migrations ./migrations
 USER node
 EXPOSE 10000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \

@@ -18,13 +18,14 @@ export const CATEGORIES = [
   'document_verification',
   'job_updates',
   'scholarships',
+  'government_schemes',
 ] as const;
 export type Category = (typeof CATEGORIES)[number];
 
 export const MAX_MARKUP_DEPTH = 200;
 export const MAX_MARKUP_NODES = 100_000;
 export const MAX_LISTING_ITEMS = 500;
-export const MAX_STORED_RECORDS = 1000;
+export const MAX_STORED_RECORDS = 20_000;
 export const MAX_EVIDENCE_CHARS = 300;
 /** A listing older than this is never served, not even labelled stale. */
 export const MAX_STALE_MS = 24 * 60 * 60 * 1000;
@@ -53,4 +54,5 @@ export const CATEGORY_PRIORITY: Readonly<Record<Category, number>> = {
   document_verification: 8,
   job_updates: 8,
   scholarships: 8,
+  government_schemes: 8,
 };

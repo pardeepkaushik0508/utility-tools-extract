@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import { z } from 'zod';
 import { SOURCES } from './sources.ts';
 
@@ -17,6 +18,20 @@ const apiKey = z
   .string()
   .regex(/^[A-Za-z0-9_-]{43,128}$/, 'must be 43-128 base64url characters (npm run generate-secret)')
   .refine((v) => new Set(v).size >= 16, 'is not random enough (npm run generate-secret)');
+
+const DELIVERY_URL_RULE =
+  'must be a plain https:// address with a host name: no port, user, query or IP address';
+function isDeliveryUrl(value: string): boolean {
+  if (!URL.canParse(value)) return false;
+  const u = new URL(value);
+  const host = u.hostname.replace(/^\[|\]$/g, '');
+  return (
+    u.protocol === 'https:' &&
+    !(u.port || u.username || u.password || u.search || u.hash) &&
+    !isIP(host) &&
+    host.includes('.')
+  );
+}
 
 const confirmableIds = SOURCES.filter((s) => s.permission === 'REQUIRES_PERMISSION').map(
   (s) => s.id,
@@ -49,7 +64,20 @@ const schema = z
     PERSISTENT_BUDGET: alwaysOn,
     INCREMENTAL_SYNC: alwaysOn,
     DUPLICATE_PREVENTION: alwaysOn,
-    STATE_FILE: z.string().max(500).optional(),
+    DATABASE_URL: z
+      .string()
+      .regex(/^postgres(?:ql)?:\/\/\S+$/, 'must be a postgresql:// address')
+      .max(1000),
+    PDF_EXTRACTION: bool(true),
+    MAX_PDF_BYTES: int(10485760, 1024, 26214400),
+    MAX_PDF_PAGES: int(60, 1, 300),
+    PDF_TIMEOUT_MS: int(20000, 100, 60000),
+    PDF_MEMORY_MB: int(160, 32, 1024),
+    // Where finished records are sent. All three are needed; without them records wait in the queue.
+    DELIVERY_URL: z.string().max(500).refine(isDeliveryUrl, DELIVERY_URL_RULE).optional(),
+    DELIVERY_API_KEY: apiKey.optional(),
+    DELIVERY_SIGNING_SECRET: apiKey.optional(),
+    DELIVERY_MAX_ATTEMPTS: int(10, 1, 50),
     AI_EXTRACTION: bool(true),
     AI_MODEL: z
       .string()
@@ -86,16 +114,19 @@ const schema = z
     path: ['RESERVED_REQUESTS'],
     message: 'must be below MAX_REQUESTS_PER_24_HOURS',
   })
-  // Silently using a temporary folder in production would forget the budget on every deploy.
-  .refine((e) => e.STATE_FILE || e.NODE_ENV !== 'production', {
-    path: ['STATE_FILE'],
-    message: 'is required in production and must be on a persistent disk',
-  })
-  .refine((e) => e.STATE_FILE !== ':memory:' || e.NODE_ENV === 'test', {
-    path: ['STATE_FILE'],
-    message: 'must be a file: the request budget has to survive a restart',
-  })
-  .transform((e) => ({ ...e, STATE_FILE: e.STATE_FILE ?? 'data/state.db' }));
+  .refine(
+    (e) => new Set([!e.DELIVERY_URL, !e.DELIVERY_API_KEY, !e.DELIVERY_SIGNING_SECRET]).size === 1,
+    {
+      path: ['DELIVERY_URL'],
+      message: 'DELIVERY_URL, DELIVERY_API_KEY and DELIVERY_SIGNING_SECRET belong together',
+    },
+  )
+  .refine(
+    (e) =>
+      !e.DELIVERY_API_KEY ||
+      ![e.DELIVERY_SIGNING_SECRET, e.API_KEY, e.API_KEY_PREVIOUS].includes(e.DELIVERY_API_KEY),
+    { path: ['DELIVERY_API_KEY'], message: 'must differ from every other secret' },
+  );
 
 export type Env = z.infer<typeof schema>;
 

@@ -1,13 +1,19 @@
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import type { PoolClient } from 'pg';
 import { MAX_STORED_RECORDS, type Category } from '../config/constants.ts';
 import type { Env } from '../config/env.ts';
+import { sha256 } from '../extractors/record.ts';
+import type { Logger } from '../utils/logger.ts';
+import { Timings } from '../utils/timings.ts';
 import type { Notification } from '../validators/notification.schema.ts';
+import { isComplete, lastDeadline, type CoverageRow } from './coverage.ts';
+import { createPool, storageError, type Database } from './database.ts';
+import type { Known } from './deduplication.service.ts';
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
-const LEDGER_RETENTION_MS = 30 * DAY_MS;
+const RETENTION_MS = 30 * DAY_MS;
 /** Waiting this long is worth one priority level, so every job is eventually the most urgent. */
 export const AGING_MS = 6 * 60 * 60 * 1000;
 
@@ -51,7 +57,7 @@ export interface SavedPage {
 }
 export interface Job {
   key: string;
-  kind: 'LISTING' | 'DETAIL' | 'AI';
+  kind: 'LISTING' | 'DETAIL' | 'PDF' | 'AI';
   sourceId: string;
   category: Category;
   recordId: string | null;
@@ -73,94 +79,141 @@ export interface StoredRecord {
   checkedAt: number;
 }
 
+export interface HistoryEntry {
+  operation: 'FETCH' | 'PDF' | 'AI' | 'JOB' | 'DELIVERY';
+  sourceId: string | null;
+  subject: string;
+  outcome: string;
+  errorCode?: string | null;
+  durationMs: number;
+}
+export interface Delivery {
+  id: string;
+  attempts: number;
+  /** Grows with every change of the record, so a receiver can ignore a late older version. */
+  revision: number;
+  record: Notification;
+}
+export type DeliveryStatus = 'PENDING' | 'DELIVERED' | 'REJECTED' | 'DEAD' | 'SUPERSEDED';
+
 type StoreEnv = Pick<
   Env,
-  | 'STATE_FILE'
+  | 'DATABASE_URL'
   | 'MAX_REQUESTS_PER_24_HOURS'
   | 'MAX_CONCURRENT_REQUESTS'
   | 'RESERVED_REQUESTS'
   | 'REQUEST_TIMEOUT_MS'
   | 'CACHE_MAX_ENTRIES'
 >;
+interface RecordRow {
+  record: Notification;
+  changedAt: number;
+  checkedAt: number;
+}
 
-const SCHEMA = `
-  CREATE TABLE IF NOT EXISTS requests (
-    id INTEGER PRIMARY KEY, at INTEGER NOT NULL, finished_at INTEGER, source_id TEXT NOT NULL,
-    path TEXT NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL, outcome TEXT);
-  CREATE INDEX IF NOT EXISTS requests_at ON requests (at);
-  CREATE TABLE IF NOT EXISTS pages (
-    key TEXT PRIMARY KEY, url TEXT NOT NULL, body BLOB NOT NULL, fetched_at INTEGER NOT NULL,
-    etag TEXT, last_modified TEXT);
-  CREATE TABLE IF NOT EXISTS records (
-    id TEXT PRIMARY KEY, source_id TEXT NOT NULL, category TEXT NOT NULL, json TEXT NOT NULL,
-    changed_at INTEGER NOT NULL, seen_at INTEGER NOT NULL, checked_at INTEGER NOT NULL DEFAULT 0);
-  CREATE TABLE IF NOT EXISTS jobs (
-    key TEXT PRIMARY KEY, kind TEXT NOT NULL, source_id TEXT NOT NULL, category TEXT NOT NULL,
-    record_id TEXT, reason TEXT NOT NULL, priority INTEGER NOT NULL, enqueued_at INTEGER NOT NULL,
-    not_before INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
-  CREATE TABLE IF NOT EXISTS ai_results (
-    hash TEXT PRIMARY KEY, model TEXT NOT NULL, json TEXT, at INTEGER NOT NULL);
-  CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-`;
+const RECORD = 'record, changed_at AS "changedAt", checked_at AS "checkedAt"';
+const JOB = `key, kind, source_id AS "sourceId", category, record_id AS "recordId", reason, priority,
+  enqueued_at AS "enqueuedAt", not_before AS "notBefore", attempts`;
 
 /**
- * Everything that must survive a restart, in one SQLite file. Processes sharing the file share one
+ * Everything that must survive a restart, in PostgreSQL. All processes using the database share one
  * request budget: a request may only be sent after `reserve` has recorded it.
  */
 export class Store {
-  readonly #db: DatabaseSync;
+  readonly timings = new Timings();
+  readonly #db: Database;
   readonly #env: StoreEnv;
+  /** The transaction the current call runs in, if any. */
+  readonly #tx = new AsyncLocalStorage<PoolClient>();
 
-  constructor(env: StoreEnv) {
+  constructor(env: StoreEnv, log: Pick<Logger, 'error'>, db?: Database) {
     this.#env = env;
-    if (env.STATE_FILE !== ':memory:') mkdirSync(dirname(env.STATE_FILE), { recursive: true });
-    this.#db = new DatabaseSync(env.STATE_FILE, { timeout: 10_000 });
-    // FULL: a request is on disk before it is sent, so a power cut cannot return it to the budget.
-    this.#db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
-    this.#db.exec(SCHEMA);
+    this.#db = db ?? createPool(env.DATABASE_URL, log);
   }
 
-  #all<T>(sql: string, ...args: SQLInputValue[]): T[] {
-    return this.#db.prepare(sql).all(...args) as T[];
+  async #all<T>(sql: string, ...args: unknown[]): Promise<T[]> {
+    return (await this.#query(sql, args)).rows as T[];
   }
-  #get<T>(sql: string, ...args: SQLInputValue[]): T | undefined {
-    return this.#db.prepare(sql).get(...args) as T | undefined;
+  async #get<T>(sql: string, ...args: unknown[]): Promise<T | undefined> {
+    return (await this.#all<T>(sql, ...args))[0];
   }
-  #run(sql: string, ...args: SQLInputValue[]): number {
-    return Number(this.#db.prepare(sql).run(...args).changes);
+  async #run(sql: string, ...args: unknown[]): Promise<number> {
+    return (await this.#query(sql, args)).rowCount ?? 0;
   }
-  /** IMMEDIATE takes the write lock first, so no other process can act between check and write. */
-  #exclusive<T>(work: () => T): T {
-    if (this.#db.isTransaction) return work();
-    this.#db.exec('BEGIN IMMEDIATE');
+  async #query(sql: string, args: unknown[]) {
     try {
-      const result = work();
-      this.#db.exec('COMMIT');
+      return await this.timings.time('database', () =>
+        (this.#tx.getStore() ?? this.#db).query(sql, args),
+      );
+    } catch (err) {
+      throw storageError(err);
+    }
+  }
+  /** One transaction at a time across all processes, so nothing can change between check and write. */
+  async #exclusive<T>(work: () => Promise<T>): Promise<T> {
+    if (this.#tx.getStore()) return work();
+    const client = await this.#db.connect().catch((err: unknown) => {
+      throw storageError(err);
+    });
+    try {
+      const result = await this.#tx.run(client, async () => {
+        await this.#run('BEGIN');
+        await this.#run("SELECT pg_advisory_xact_lock(hashtext(current_schema() || ':store'))");
+        const value = await work();
+        await this.#run('COMMIT');
+        return value;
+      });
+      client.release();
       return result;
     } catch (err) {
-      this.#db.exec('ROLLBACK');
+      // A connection that cannot roll back is closed, which rolls back too.
+      await client.query('ROLLBACK').then(
+        () => client.release(),
+        () => client.release(true),
+      );
       throw err;
     }
   }
 
   /** Many writes, one commit. */
-  batch(work: () => void): void {
-    this.#exclusive(work);
+  batch<T>(work: () => Promise<T>): Promise<T> {
+    return this.#exclusive(work);
   }
 
-  close(): void {
-    this.#db.close();
+  async ping(): Promise<void> {
+    await this.#run('SELECT 1 FROM schema_migrations LIMIT 1');
+  }
+
+  async close(): Promise<void> {
+    await this.#db.end();
+  }
+
+  /** Drops what is past its retention. Runs at start and once a day. */
+  async prune(): Promise<void> {
+    const old = Date.now() - RETENTION_MS;
+    await this.#run('DELETE FROM requests WHERE at < $1', old);
+    await this.#run('DELETE FROM history WHERE at < $1', old);
+    await this.#run("DELETE FROM deliveries WHERE status <> 'PENDING' AND finished_at < $1", old);
+    await this.#exclusive(async () => {
+      await this.#run(
+        'DELETE FROM records WHERE id IN (SELECT id FROM records ORDER BY seen_at DESC, id OFFSET $1)',
+        MAX_STORED_RECORDS,
+      );
+      await this.#run(
+        "DELETE FROM deliveries WHERE status = 'PENDING' AND record_id NOT IN (SELECT id FROM records)",
+      );
+    });
   }
 
   // ---- request budget --------------------------------------------------------------------------
 
   /** When a request of this urgency could next start, judged by the budget alone. */
-  #freeAt(urgent: boolean, now: number): number {
+  async #freeAt(urgent: boolean, now: number): Promise<number> {
     const limit = this.#env.MAX_REQUESTS_PER_24_HOURS - (urgent ? 0 : this.#env.RESERVED_REQUESTS);
     if (limit <= 0) return now + DAY_MS;
     // The newest `limit` requests must include one that has already left the window.
-    const row = this.#get<{ at: number }>(
-      'SELECT at FROM requests WHERE at > ? ORDER BY at DESC LIMIT 1 OFFSET ?',
+    const row = await this.#get<{ at: number }>(
+      'SELECT at FROM requests WHERE at > $1 ORDER BY at DESC LIMIT 1 OFFSET $2',
       now - DAY_MS,
       limit - 1,
     );
@@ -173,64 +226,67 @@ export class Store {
     kind: RequestKind,
     intent: Intent,
     minIntervalMs: number,
-  ): Reservation {
-    return this.#exclusive((): Reservation => {
+  ): Promise<Reservation> {
+    return this.#exclusive(async (): Promise<Reservation> => {
       const now = Date.now();
-      if ((this.pageFetchedAt(intent.key) ?? 0) > intent.since) {
-        this.count('duplicateRequestsPrevented');
+      if (((await this.pageFetchedAt(intent.key)) ?? 0) > intent.since) {
+        await this.count('duplicateRequestsPrevented');
         return { state: 'ALREADY_SAVED' };
       }
-      const until = this.#freeAt(URGENT_REASONS.includes(intent.reason), now);
+      const until = await this.#freeAt(URGENT_REASONS.includes(intent.reason), now);
       if (until > now) return { state: 'EXHAUSTED', until };
       // A crashed worker never finishes its request; its slot is free once the timeout has passed.
-      const active = this.#get<{ n: number }>(
-        'SELECT count(*) AS n FROM requests WHERE finished_at IS NULL AND at > ?',
+      const { active, last } = (await this.#get<{ active: number; last: number | null }>(
+        `SELECT count(*) FILTER (WHERE finished_at IS NULL AND at > $1) AS active,
+           max(at) FILTER (WHERE source_id = $2) AS last FROM requests`,
         now - this.#env.REQUEST_TIMEOUT_MS - 5000,
-      )!.n;
-      if (active >= this.#env.MAX_CONCURRENT_REQUESTS) return { state: 'WAIT', ms: 100 };
-      const last = this.#get<{ at: number | null }>(
-        'SELECT max(at) AS at FROM requests WHERE source_id = ?',
         sourceId,
-      )!.at;
+      ))!;
+      if (active >= this.#env.MAX_CONCURRENT_REQUESTS) return { state: 'WAIT', ms: 100 };
       const gap = (last ?? 0) + minIntervalMs - now;
       if (gap > 0) return { state: 'WAIT', ms: Math.min(gap, minIntervalMs) };
 
-      this.#run('DELETE FROM requests WHERE at < ?', now - LEDGER_RETENTION_MS);
-      const { lastInsertRowid } = this.#db
-        .prepare('INSERT INTO requests (at, source_id, path, kind, reason) VALUES (?, ?, ?, ?, ?)')
-        .run(now, sourceId, path, kind, intent.reason);
-      return { state: 'GRANTED', id: Number(lastInsertRowid) };
+      const row = await this.#get<{ id: number }>(
+        `INSERT INTO requests (at, source_id, path, kind, reason) VALUES ($1, $2, $3, $4, $5)
+         RETURNING id`,
+        now,
+        sourceId,
+        path,
+        kind,
+        intent.reason,
+      );
+      return { state: 'GRANTED', id: row!.id };
     });
   }
 
-  finish(id: number, outcome: string): void {
-    this.#run(
-      'UPDATE requests SET finished_at = ?, outcome = ? WHERE id = ?',
+  async finish(id: number, outcome: string): Promise<void> {
+    await this.#run(
+      'UPDATE requests SET finished_at = $1, outcome = $2 WHERE id = $3',
       Date.now(),
       outcome,
       id,
     );
   }
 
-  budget() {
+  async budget() {
     const now = Date.now();
     const maximum = this.#env.MAX_REQUESTS_PER_24_HOURS;
-    const consumed = this.#get<{ n: number }>(
-      'SELECT count(*) AS n FROM requests WHERE at > ?',
+    const consumed = (await this.#get<{ n: number }>(
+      'SELECT count(*) AS n FROM requests WHERE at > $1',
       now - DAY_MS,
-    )!.n;
+    ))!.n;
     return {
       maximumPer24Hours: maximum,
       consumed,
       remaining: Math.max(0, maximum - consumed),
       reservedForUrgent: this.#env.RESERVED_REQUESTS,
-      nextRequestAt: this.#freeAt(false, now),
-      nextUrgentRequestAt: this.#freeAt(true, now),
+      nextRequestAt: await this.#freeAt(false, now),
+      nextUrgentRequestAt: await this.#freeAt(true, now),
     };
   }
 
-  recentRequests() {
-    return this.#all<{
+  async recentRequests() {
+    const rows = await this.#all<{
       at: number;
       sourceId: string;
       path: string;
@@ -238,10 +294,11 @@ export class Store {
       reason: Reason;
       outcome: string | null;
     }>(
-      `SELECT at, source_id AS sourceId, path, kind, reason, outcome FROM requests
-       WHERE at > ? ORDER BY id DESC`,
+      `SELECT at, source_id AS "sourceId", path, kind, reason, outcome FROM requests
+       WHERE at > $1 ORDER BY id DESC`,
       Date.now() - DAY_MS,
-    ).map((r) => ({
+    );
+    return rows.map((r) => ({
       ...r,
       at: new Date(r.at).toISOString(),
       outcome: r.outcome ?? 'IN_PROGRESS',
@@ -251,142 +308,222 @@ export class Store {
 
   // ---- saved pages -----------------------------------------------------------------------------
 
-  pageFetchedAt(key: string): number | undefined {
-    return this.#get<{ at: number }>('SELECT fetched_at AS at FROM pages WHERE key = ?', key)?.at;
+  async pageFetchedAt(key: string): Promise<number | undefined> {
+    return (
+      await this.#get<{ at: number }>('SELECT fetched_at AS at FROM pages WHERE key = $1', key)
+    )?.at;
   }
 
-  page(key: string): SavedPage | undefined {
-    const row = this.#get<Omit<SavedPage, 'body'> & { body: Uint8Array }>(
-      `SELECT body, fetched_at AS fetchedAt, etag, last_modified AS lastModified
-       FROM pages WHERE key = ?`,
+  async page(key: string): Promise<SavedPage | undefined> {
+    const row = await this.#get<Omit<SavedPage, 'body'> & { body: Uint8Array }>(
+      `SELECT body, fetched_at AS "fetchedAt", etag, last_modified AS "lastModified"
+       FROM pages WHERE key = $1`,
       key,
     );
     return row && { ...row, body: gunzipSync(row.body).toString() };
   }
 
   /** Replaces every older copy of the same URL, whatever listing entry it was read for. */
-  savePage(key: string, url: string, page: SavedPage): void {
-    const body = gzipSync(page.body);
-    this.#exclusive(() => {
-      this.#run('DELETE FROM pages WHERE url = ?', url);
-      this.#run(
-        'INSERT INTO pages (key, url, body, fetched_at, etag, last_modified) VALUES (?, ?, ?, ?, ?, ?)',
+  async savePage(key: string, url: string, page: SavedPage): Promise<void> {
+    await this.#exclusive(async () => {
+      await this.#run('DELETE FROM pages WHERE url = $1 OR key = $2', url, key);
+      await this.#run(
+        `INSERT INTO pages (key, url, body, content_hash, fetched_at, etag, last_modified)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
         key,
         url,
-        body,
+        gzipSync(page.body),
+        sha256(page.body),
         page.fetchedAt,
         page.etag,
         page.lastModified,
       );
-      this.#run(
-        'DELETE FROM pages WHERE key NOT IN (SELECT key FROM pages ORDER BY fetched_at DESC LIMIT ?)',
+      await this.#run(
+        'DELETE FROM pages WHERE key IN (SELECT key FROM pages ORDER BY fetched_at DESC OFFSET $1)',
         this.#env.CACHE_MAX_ENTRIES,
       );
     });
   }
 
-  touchPage(key: string, fetchedAt: number): void {
-    this.#run('UPDATE pages SET fetched_at = ? WHERE key = ?', fetchedAt, key);
+  async touchPage(key: string, fetchedAt: number): Promise<void> {
+    await this.#run('UPDATE pages SET fetched_at = $1 WHERE key = $2', fetchedAt, key);
   }
 
-  pageCount(): number {
-    return this.#get<{ n: number }>('SELECT count(*) AS n FROM pages')!.n;
+  async pageCount(): Promise<number> {
+    return (await this.#get<{ n: number }>('SELECT count(*) AS n FROM pages'))!.n;
   }
 
   // ---- records ---------------------------------------------------------------------------------
 
-  #toRecord = (row: { json: string; changedAt: number; checkedAt: number }): StoredRecord => ({
-    record: JSON.parse(row.json) as Notification,
-    changedAt: row.changedAt,
-    checkedAt: row.checkedAt,
-  });
+  async record(id: string): Promise<StoredRecord | undefined> {
+    return this.#get<RecordRow>(`SELECT ${RECORD} FROM records WHERE id = $1`, id);
+  }
 
-  record(id: string): StoredRecord | undefined {
-    const row = this.#get<{ json: string; changedAt: number; checkedAt: number }>(
-      'SELECT json, changed_at AS changedAt, checked_at AS checkedAt FROM records WHERE id = ?',
-      id,
+  async recordsById(ids: string[]): Promise<Map<string, StoredRecord>> {
+    const rows = await this.#all<RecordRow>(
+      `SELECT ${RECORD} FROM records WHERE id = ANY($1)`,
+      ids,
     );
-    return row && this.#toRecord(row);
+    return new Map(rows.map((r) => [r.record.id, r]));
   }
 
-  records(): StoredRecord[] {
-    return this.#all<{ json: string; changedAt: number; checkedAt: number }>(
-      'SELECT json, changed_at AS changedAt, checked_at AS checkedAt FROM records ORDER BY id',
-    ).map(this.#toRecord);
+  /** Records whose application or fee date is `today` or later. */
+  async openRecords(today: string): Promise<StoredRecord[]> {
+    return this.#all<RecordRow>(
+      `SELECT ${RECORD} FROM records WHERE deadline >= $1 ORDER BY id`,
+      today,
+    );
   }
 
-  listRecords(filter: {
+  async known(): Promise<(Known & { id: string })[]> {
+    return this.#all(
+      'SELECT id, fingerprint, listing_fingerprint AS "listingFingerprint" FROM records',
+    );
+  }
+
+  async coverageRows(): Promise<CoverageRow[]> {
+    return this.#all(
+      `SELECT category, status, level, complete, count(*) AS n, count(*) FILTER (WHERE ai) AS ai
+       FROM records GROUP BY category, status, level, complete`,
+    );
+  }
+
+  async listRecords(filter: {
     sourceId?: string | undefined;
     category?: string | undefined;
     cursor?: string | undefined;
+    statuses?: string[] | undefined;
     changedAfter: number;
     limit: number;
-  }): Notification[] {
-    return this.#all<{ json: string }>(
-      `SELECT json FROM records WHERE (?1 IS NULL OR source_id = ?1) AND (?2 IS NULL OR category = ?2)
-       AND changed_at > ?3 AND id > ?4 ORDER BY id LIMIT ?5`,
+  }): Promise<Notification[]> {
+    const rows = await this.#all<{ record: Notification }>(
+      `SELECT record FROM records WHERE ($1::text IS NULL OR source_id = $1)
+       AND ($2::text IS NULL OR category = $2) AND ($3::text[] IS NULL OR status = ANY($3))
+       AND changed_at > $4 AND id > $5 COLLATE "C" ORDER BY id COLLATE "C" LIMIT $6`,
       filter.sourceId ?? null,
       filter.category ?? null,
+      filter.statuses ?? null,
       filter.changedAfter,
       filter.cursor ?? '',
       filter.limit,
-    ).map((r) => JSON.parse(r.json) as Notification);
+    );
+    return rows.map((r) => r.record);
   }
 
-  saveRecord(record: Notification, changedAt: number): void {
-    const now = Date.now();
-    this.#run(
-      `INSERT INTO records (id, source_id, category, json, changed_at, seen_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT (id) DO UPDATE SET json = excluded.json, changed_at = excluded.changed_at,
-         seen_at = excluded.seen_at`,
-      record.id,
-      record.source.id,
-      record.category,
-      JSON.stringify(record),
-      changedAt,
-      now,
-    );
-    this.#run(
-      'DELETE FROM records WHERE id IN (SELECT id FROM records ORDER BY seen_at DESC, id LIMIT -1 OFFSET ?)',
-      MAX_STORED_RECORDS,
-    );
+  /**
+   * Saves records and, in the same transaction, queues each version that differs from the stored one
+   * for delivery. A version still waiting to be sent is replaced by the newer one.
+   */
+  async saveRecords(entries: { record: Notification; changedAt: number }[]): Promise<void> {
+    if (!entries.length) return;
+    await this.#exclusive(async () => {
+      const now = Date.now();
+      const records = entries.map((e) => e.record);
+      const ids = records.map((r) => r.id);
+      const before = new Map(
+        (
+          await this.#all<{ id: string; fingerprint: string }>(
+            'SELECT id, fingerprint FROM records WHERE id = ANY($1)',
+            ids,
+          )
+        ).map((r) => [r.id, r.fingerprint]),
+      );
+      await this.#run(
+        `INSERT INTO records (id, source_id, category, status, level, complete, ai, deadline,
+           fingerprint, listing_fingerprint, record, changed_at, seen_at)
+         SELECT *, $13::bigint FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+           $6::boolean[], $7::boolean[], $8::text[], $9::text[], $10::text[], $11::json[], $12::bigint[])
+         ON CONFLICT (id) DO UPDATE SET status = excluded.status, level = excluded.level,
+           complete = excluded.complete, ai = excluded.ai, deadline = excluded.deadline,
+           fingerprint = excluded.fingerprint, listing_fingerprint = excluded.listing_fingerprint,
+           record = excluded.record, changed_at = excluded.changed_at, seen_at = excluded.seen_at`,
+        ids,
+        records.map((r) => r.source.id),
+        records.map((r) => r.category),
+        records.map((r) => r.verification.status),
+        records.map((r) => r.extraction.level),
+        records.map(isComplete),
+        records.map((r) => r.verification.warnings.some((w) => w.code === 'AI_EXTRACTED')),
+        records.map(lastDeadline),
+        records.map((r) => r.fingerprint),
+        records.map((r) => r.listingFingerprint),
+        records.map((r) => JSON.stringify(r)),
+        entries.map((e) => e.changedAt),
+        now,
+      );
+      const changed = records.filter((r) => before.get(r.id) !== r.fingerprint);
+      if (!changed.length) return;
+      const changedIds = changed.map((r) => r.id);
+      await this.#run(
+        `UPDATE deliveries SET status = 'SUPERSEDED', finished_at = $1
+         WHERE status = 'PENDING' AND record_id = ANY($2)`,
+        now,
+        changedIds,
+      );
+      await this.#run(
+        `INSERT INTO deliveries (id, record_id, fingerprint, status, created_at, next_attempt_at)
+         SELECT id, record_id, fingerprint, 'PENDING', $4::bigint, $4::bigint
+         FROM unnest($1::uuid[], $2::text[], $3::text[]) AS n (id, record_id, fingerprint)`,
+        changed.map(() => randomUUID()),
+        changedIds,
+        changed.map((r) => r.fingerprint),
+        now,
+      );
+    });
   }
 
-  markChecked(id: string): void {
-    this.#run('UPDATE records SET checked_at = ? WHERE id = ?', Date.now(), id);
+  saveRecord(record: Notification, changedAt: number): Promise<void> {
+    return this.saveRecords([{ record, changedAt }]);
+  }
+
+  async markChecked(id: string): Promise<void> {
+    await this.#run('UPDATE records SET checked_at = $1 WHERE id = $2', Date.now(), id);
   }
 
   // ---- job queue -------------------------------------------------------------------------------
 
   /** Returns false when the same work was already queued; the more urgent of the two wins. */
-  enqueue(job: NewJob): boolean {
-    const key = [job.kind, job.recordId ?? `${job.sourceId}|${job.category}`].join('|');
+  async enqueue(job: NewJob): Promise<boolean> {
+    return (await this.enqueueAll([job])) === 1;
+  }
+
+  /** Returns how many of the jobs were not queued before. */
+  async enqueueAll(jobs: NewJob[]): Promise<number> {
+    if (!jobs.length) return 0;
+    // One row per key: a statement cannot update the same row twice.
+    const unique = new Map<string, NewJob>();
+    for (const job of jobs) {
+      const key = [job.kind, job.recordId ?? `${job.sourceId}|${job.category}`].join('|');
+      const other = unique.get(key);
+      if (!other || other.priority > job.priority) unique.set(key, job);
+    }
     const now = Date.now();
-    return this.#exclusive(() => {
-      const added = this.#run(
-        `INSERT OR IGNORE INTO jobs
-           (key, kind, source_id, category, record_id, reason, priority, enqueued_at, not_before)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        key,
-        job.kind,
-        job.sourceId,
-        job.category,
-        job.recordId,
-        job.reason,
-        job.priority,
+    const list = [...unique.values()];
+    return this.#exclusive(async () => {
+      const rows = await this.#all<{ added: boolean }>(
+        `INSERT INTO jobs
+           (key, kind, source_id, category, record_id, reason, priority, not_before, enqueued_at)
+         SELECT *, $9::bigint FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+           $6::text[], $7::integer[], $8::bigint[])
+         ON CONFLICT (key) DO UPDATE SET
+           reason = CASE WHEN jobs.priority > excluded.priority THEN excluded.reason ELSE jobs.reason END,
+           priority = least(jobs.priority, excluded.priority)
+         RETURNING xmax = 0 AS added`,
+        [...unique.keys()],
+        list.map((j) => j.kind),
+        list.map((j) => j.sourceId),
+        list.map((j) => j.category),
+        list.map((j) => j.recordId),
+        list.map((j) => j.reason),
+        list.map((j) => j.priority),
+        list.map((j) => j.notBefore ?? now),
         now,
-        job.notBefore ?? now,
       );
-      if (added) return true;
-      this.#run(
-        'UPDATE jobs SET priority = ?1, reason = ?2 WHERE key = ?3 AND priority > ?1',
-        job.priority,
-        job.reason,
-        key,
-      );
-      if (job.kind === 'LISTING') this.count('duplicateRequestsPrevented');
-      return false;
+      const added = rows.filter((r) => r.added).length;
+      const listings = list.filter((j) => j.kind === 'LISTING').length;
+      // Only listing jobs are requested by callers, and they never share a call with other kinds.
+      if (listings > added) await this.count('duplicateRequestsPrevented', listings - added);
+      return added;
     });
   }
 
@@ -394,66 +531,218 @@ export class Store {
    * Takes the most urgent job that may run now and hides it for `leaseMs`. If this process dies,
    * the job becomes visible again by itself.
    */
-  claim(leaseMs: number, aiReady: boolean): Job | undefined {
-    return this.#exclusive(() => {
+  claim(leaseMs: number, aiReady: boolean): Promise<Job | undefined> {
+    return this.#exclusive(async () => {
       const now = Date.now();
-      const urgent = URGENT_REASONS.map((r) => `'${r}'`).join(', ');
-      const job = this.#get<Job>(
-        `SELECT key, kind, source_id AS sourceId, category, record_id AS recordId, reason, priority,
-           enqueued_at AS enqueuedAt, not_before AS notBefore, attempts
-         FROM jobs WHERE not_before <= ?1 AND (
-           (kind = 'AI' AND ?2) OR (kind <> 'AI' AND (?3 OR (?4 AND reason IN (${urgent})))))
-         ORDER BY priority * ${AGING_MS} + enqueued_at, key LIMIT 1`,
+      return this.#get<Job>(
+        `WITH next AS (
+           SELECT * FROM jobs WHERE not_before <= $1 AND (
+             (kind = 'AI' AND $2) OR (kind <> 'AI' AND ($3 OR ($4 AND reason = ANY($5)))))
+           ORDER BY priority::bigint * ${AGING_MS} + enqueued_at, key COLLATE "C" LIMIT 1),
+         hidden AS (UPDATE jobs SET not_before = $6 WHERE key IN (SELECT key FROM next))
+         SELECT ${JOB} FROM next`,
         now,
-        aiReady ? 1 : 0,
-        this.#freeAt(false, now) <= now ? 1 : 0,
-        this.#freeAt(true, now) <= now ? 1 : 0,
+        aiReady,
+        (await this.#freeAt(false, now)) <= now,
+        (await this.#freeAt(true, now)) <= now,
+        URGENT_REASONS,
+        now + leaseMs,
       );
-      if (job) this.#run('UPDATE jobs SET not_before = ? WHERE key = ?', now + leaseMs, job.key);
-      return job;
     });
   }
 
-  reschedule(key: string, notBefore: number, attempts: number): void {
-    this.#run(
-      'UPDATE jobs SET not_before = ?, attempts = ? WHERE key = ?',
+  async reschedule(key: string, notBefore: number, attempts: number): Promise<void> {
+    await this.#run(
+      'UPDATE jobs SET not_before = $1, attempts = $2 WHERE key = $3',
       notBefore,
       attempts,
       key,
     );
   }
 
-  complete(key: string): void {
-    this.#run('DELETE FROM jobs WHERE key = ?', key);
+  async complete(...keys: string[]): Promise<void> {
+    if (keys.length) await this.#run('DELETE FROM jobs WHERE key = ANY($1)', keys);
   }
 
   /** Makes a source's postponed work eligible again, after an operator has confirmed access. */
-  releaseSource(sourceId: string): void {
-    this.#run('UPDATE jobs SET not_before = ? WHERE source_id = ?', Date.now(), sourceId);
+  async releaseSource(sourceId: string): Promise<void> {
+    await this.#run('UPDATE jobs SET not_before = $1 WHERE source_id = $2', Date.now(), sourceId);
   }
 
-  jobs(): Job[] {
+  async jobs(): Promise<Job[]> {
     return this.#all<Job>(
-      `SELECT key, kind, source_id AS sourceId, category, record_id AS recordId, reason, priority,
-         enqueued_at AS enqueuedAt, not_before AS notBefore, attempts
-       FROM jobs ORDER BY priority * ${AGING_MS} + enqueued_at, key`,
+      `SELECT ${JOB} FROM jobs
+       ORDER BY priority::bigint * ${AGING_MS} + enqueued_at, key COLLATE "C"`,
     );
   }
 
-  // ---- AI results, counters and small state ----------------------------------------------------
+  // ---- delivery --------------------------------------------------------------------------------
+
+  /** Takes the next version to send. Counted as an attempt now, so a crash cannot repeat it forever. */
+  async claimDelivery(leaseMs: number): Promise<Delivery | undefined> {
+    const now = Date.now();
+    return this.#get<Delivery>(
+      `WITH taken AS (
+         UPDATE deliveries SET attempts = attempts + 1, next_attempt_at = $2 WHERE id = (
+           SELECT id FROM deliveries WHERE status = 'PENDING' AND next_attempt_at <= $1
+           ORDER BY next_attempt_at, created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
+         RETURNING id, record_id, attempts)
+       SELECT t.id, t.attempts, r.changed_at AS revision, r.record
+       FROM taken t JOIN records r ON r.id = t.record_id`,
+      now,
+      now + leaseMs,
+    );
+  }
+
+  async finishDelivery(id: string, status: DeliveryStatus, detail: string): Promise<void> {
+    await this.#run(
+      `UPDATE deliveries SET status = $2, finished_at = $3,
+         result = CASE WHEN $2 = 'DELIVERED' THEN $4 END,
+         last_error = CASE WHEN $2 = 'DELIVERED' THEN NULL ELSE $4 END
+       WHERE id = $1 AND status = 'PENDING'`,
+      id,
+      status,
+      Date.now(),
+      detail,
+    );
+  }
+
+  async retryDelivery(id: string, at: number, error: string): Promise<void> {
+    await this.#run(
+      `UPDATE deliveries SET next_attempt_at = $2, last_error = $3
+       WHERE id = $1 AND status = 'PENDING'`,
+      id,
+      at,
+      error,
+    );
+  }
+
+  async nextDeliveryAt(): Promise<number | null> {
+    return (await this.#get<{ at: number | null }>(
+      "SELECT min(next_attempt_at) AS at FROM deliveries WHERE status = 'PENDING'",
+    ))!.at;
+  }
+
+  /** Queues given-up deliveries again, unless a newer version of the record is already waiting. */
+  async requeueDeliveries(): Promise<number> {
+    return this.#exclusive(() =>
+      this.#run(
+        `UPDATE deliveries SET status = 'PENDING', attempts = 0, next_attempt_at = $1, finished_at = NULL
+         WHERE id IN (
+           SELECT DISTINCT ON (d.record_id) d.id FROM deliveries d
+           JOIN records r ON r.id = d.record_id AND r.fingerprint = d.fingerprint
+           WHERE d.status IN ('DEAD', 'REJECTED') AND NOT EXISTS (
+             SELECT 1 FROM deliveries n WHERE n.record_id = d.record_id AND n.created_at >= d.created_at
+               AND n.status IN ('PENDING', 'DELIVERED'))
+           ORDER BY d.record_id, d.created_at DESC)`,
+        Date.now(),
+      ),
+    );
+  }
+
+  async deliveryReport() {
+    const counts = await this.#all<{ status: DeliveryStatus; n: number }>(
+      'SELECT status, count(*) AS n FROM deliveries GROUP BY status',
+    );
+    const of = (status: DeliveryStatus) => counts.find((c) => c.status === status)?.n ?? 0;
+    const last = await this.#get<{ at: number | null }>(
+      "SELECT max(finished_at) AS at FROM deliveries WHERE status = 'DELIVERED'",
+    );
+    const next = await this.nextDeliveryAt();
+    const problems = await this.#all(
+      `SELECT id, record_id AS "recordId", status, attempts, last_error AS "lastError"
+       FROM deliveries WHERE last_error IS NOT NULL AND status <> 'SUPERSEDED'
+       ORDER BY created_at DESC, id LIMIT 20`,
+    );
+    return {
+      pending: of('PENDING'),
+      delivered: of('DELIVERED'),
+      rejected: of('REJECTED'),
+      dead: of('DEAD'),
+      superseded: of('SUPERSEDED'),
+      lastDeliveredAt: last?.at ? new Date(last.at).toISOString() : null,
+      nextAttemptAt: next === null ? null : new Date(next).toISOString(),
+      problems,
+    };
+  }
+
+  // ---- history ---------------------------------------------------------------------------------
+
+  async log(entry: HistoryEntry): Promise<void> {
+    await this.#run(
+      `INSERT INTO history (at, operation, source_id, subject, outcome, error_code, duration_ms)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      Date.now(),
+      entry.operation,
+      entry.sourceId,
+      entry.subject,
+      entry.outcome,
+      entry.errorCode ?? null,
+      Math.round(entry.durationMs),
+    );
+  }
+
+  async history(onlyErrors: boolean, limit: number) {
+    const rows = await this.#all<HistoryEntry & { at: number }>(
+      `SELECT at, operation, source_id AS "sourceId", subject, outcome, error_code AS "errorCode",
+         duration_ms AS "durationMs"
+       FROM history WHERE NOT $1 OR error_code IS NOT NULL ORDER BY id DESC LIMIT $2`,
+      onlyErrors,
+      limit,
+    );
+    return rows.map((r) => ({ ...r, at: new Date(r.at).toISOString() }));
+  }
+
+  /** Work done in the last 24 hours, by kind. */
+  async throughput() {
+    return this.#all<{ operation: string; done: number; failed: number; averageMs: number }>(
+      `SELECT operation, count(*) FILTER (WHERE error_code IS NULL) AS done,
+         count(error_code) AS failed, round(avg(duration_ms))::integer AS "averageMs"
+       FROM history WHERE at > $1 GROUP BY operation ORDER BY operation`,
+      Date.now() - DAY_MS,
+    );
+  }
+
+  // ---- sources, AI results and counters --------------------------------------------------------
+
+  /** A copy of the registry for monitoring. The code stays the authority on what may be fetched. */
+  async saveSources(sources: { id: string; config: object; enabled: boolean }[]): Promise<void> {
+    await this.#run(
+      `INSERT INTO sources (id, config, enabled, updated_at)
+       SELECT *, $4::bigint FROM unnest($1::text[], $2::json[], $3::boolean[])
+       ON CONFLICT (id) DO UPDATE SET config = excluded.config, enabled = excluded.enabled,
+         updated_at = excluded.updated_at`,
+      sources.map((s) => s.id),
+      sources.map((s) => JSON.stringify(s.config)),
+      sources.map((s) => s.enabled),
+      Date.now(),
+    );
+  }
+
+  async sourceHealth(id: string): Promise<unknown> {
+    return (await this.#get<{ health: unknown }>('SELECT health FROM sources WHERE id = $1', id))
+      ?.health;
+  }
+
+  async saveSourceHealth(id: string, health: object): Promise<void> {
+    await this.#run(
+      `INSERT INTO sources (id, health, updated_at) VALUES ($1, $2, $3)
+       ON CONFLICT (id) DO UPDATE SET health = excluded.health, updated_at = excluded.updated_at`,
+      id,
+      JSON.stringify(health),
+      Date.now(),
+    );
+  }
 
   /** `null` facts mean the content was tried and gave nothing usable. */
-  aiResult(hash: string): { facts: unknown } | undefined {
-    const row = this.#get<{ json: string | null }>(
-      'SELECT json FROM ai_results WHERE hash = ?',
-      hash,
-    );
-    return row && { facts: row.json === null ? null : (JSON.parse(row.json) as unknown) };
+  async aiResult(hash: string): Promise<{ facts: unknown } | undefined> {
+    return this.#get<{ facts: unknown }>('SELECT facts FROM ai_results WHERE hash = $1', hash);
   }
 
-  saveAiResult(hash: string, model: string, facts: unknown): void {
-    this.#run(
-      'INSERT OR REPLACE INTO ai_results (hash, model, json, at) VALUES (?, ?, ?, ?)',
+  async saveAiResult(hash: string, model: string, facts: unknown): Promise<void> {
+    await this.#run(
+      `INSERT INTO ai_results (hash, model, facts, at) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (hash) DO UPDATE SET facts = excluded.facts, at = excluded.at`,
       hash,
       model,
       facts === null ? null : JSON.stringify(facts),
@@ -461,25 +750,19 @@ export class Store {
     );
   }
 
-  get(key: string): unknown {
-    const row = this.#get<{ value: string }>('SELECT value FROM kv WHERE key = ?', key);
-    return row && (JSON.parse(row.value) as unknown);
-  }
-
-  set(key: string, value: unknown): void {
-    this.#run('INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)', key, JSON.stringify(value));
-  }
-
-  count(name: string, by = 1): void {
-    this.#run(
-      `INSERT INTO kv (key, value) VALUES (?1, ?2)
-       ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + ?2`,
-      `count:${name}`,
+  async count(name: string, by = 1): Promise<void> {
+    await this.#run(
+      `INSERT INTO counters (name, value) VALUES ($1, $2)
+       ON CONFLICT (name) DO UPDATE SET value = counters.value + excluded.value`,
+      name,
       by,
     );
   }
 
-  counter(name: string): number {
-    return Number(this.get(`count:${name}`) ?? 0);
+  async counter(name: string): Promise<number> {
+    return (
+      (await this.#get<{ value: number }>('SELECT value FROM counters WHERE name = $1', name))
+        ?.value ?? 0
+    );
   }
 }

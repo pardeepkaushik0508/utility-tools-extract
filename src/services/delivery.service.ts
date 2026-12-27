@@ -1,0 +1,169 @@
+import { Agent, request, type Dispatcher } from 'undici';
+import { z } from 'zod';
+import type { Env } from '../config/env.ts';
+import { createSafeLookup } from '../security/network-guard.ts';
+import { signDelivery } from '../security/signature.ts';
+import type { Logger } from '../utils/logger.ts';
+import { parseRetryAfter } from './http.service.ts';
+import type { Worker } from './scheduler.service.ts';
+import type { Delivery, Store } from './store.service.ts';
+
+const LEASE_MS = 2 * 60_000;
+const MAX_WAIT_MS = 6 * 3600_000;
+const MAX_ACK_BYTES = 16_384;
+/** Sending the same bytes again cannot help; someone has to look. */
+const FINAL_STATUSES = [400, 409, 413, 415, 422];
+
+const acknowledgement = z.strictObject({
+  success: z.literal(true),
+  deliveryId: z.uuid(),
+  result: z.enum(['CREATED', 'UPDATED', 'DUPLICATE', 'IGNORED']),
+});
+
+type Outcome =
+  | { kind: 'DELIVERED' | 'REJECTED'; detail: string }
+  | { kind: 'RETRY'; detail: string; waitMs: number };
+
+/**
+ * Sends each new version of a record to UtilityTools. The queue is written together with the record,
+ * so nothing is lost; the receiver recognises a repeated delivery id, so nothing is applied twice.
+ */
+export class DeliveryService implements Worker {
+  onWork: (() => void) | undefined;
+  readonly #env: Env;
+  readonly #store: Store;
+  readonly #log: Logger;
+  readonly #shutdown: AbortSignal;
+  readonly #dispatcher: Dispatcher;
+  /** While the receiver fails, all deliveries wait, not only the one that found out. */
+  #pausedUntil = 0;
+  #failures = 0;
+
+  constructor(env: Env, store: Store, log: Logger, shutdown: AbortSignal, dispatcher?: Dispatcher) {
+    this.#env = env;
+    this.#store = store;
+    this.#log = log;
+    this.#shutdown = shutdown;
+    this.#dispatcher =
+      dispatcher ??
+      new Agent({
+        connections: 1,
+        connect: { lookup: createSafeLookup(), timeout: env.REQUEST_TIMEOUT_MS },
+      });
+  }
+
+  async nextWorkAt(): Promise<number | null> {
+    if (!this.#env.DELIVERY_URL) return null;
+    const next = await this.#store.nextDeliveryAt();
+    return next === null ? null : Math.max(next, this.#pausedUntil);
+  }
+
+  async runNextJob(): Promise<boolean> {
+    if (!this.#env.DELIVERY_URL || Date.now() < this.#pausedUntil) return false;
+    const delivery = await this.#store.claimDelivery(LEASE_MS);
+    if (!delivery) return false;
+    const started = Date.now();
+    const outcome = await this.#store.timings.time('delivery', () => this.#send(delivery));
+    const durationMs = Date.now() - started;
+    const { id, attempts, record } = delivery;
+
+    let status: string = outcome.kind;
+    if (outcome.kind === 'RETRY') {
+      this.#failures++;
+      const wait = Math.max(
+        outcome.waitMs,
+        Math.min(60_000 * 4 ** (this.#failures - 1), MAX_WAIT_MS),
+      );
+      this.#pausedUntil = Date.now() + wait;
+      if (attempts >= this.#env.DELIVERY_MAX_ATTEMPTS) {
+        status = 'DEAD';
+        await this.#store.finishDelivery(id, 'DEAD', outcome.detail);
+      } else await this.#store.retryDelivery(id, this.#pausedUntil, outcome.detail);
+    } else {
+      this.#failures = 0;
+      await this.#store.finishDelivery(id, outcome.kind, outcome.detail);
+    }
+    const errorCode = outcome.kind === 'DELIVERED' ? null : outcome.detail;
+    await this.#store.log({
+      operation: 'DELIVERY',
+      sourceId: record.source.id,
+      subject: record.id,
+      outcome: status,
+      errorCode,
+      durationMs,
+    });
+    this.#log[errorCode ? 'warn' : 'info'](
+      {
+        operation: 'delivery',
+        deliveryId: id,
+        recordId: record.id,
+        status,
+        attempts,
+        durationMs,
+        errorCode,
+      },
+      'delivery',
+    );
+    return true;
+  }
+
+  async #send({ id, revision, record }: Delivery): Promise<Outcome> {
+    const url = new URL(this.#env.DELIVERY_URL!);
+    const body = JSON.stringify({ schemaVersion: 1, deliveryId: id, revision, record });
+    const timestamp = Math.floor(Date.now() / 1000);
+    const retry = (detail: string, waitMs = 0): Outcome => ({ kind: 'RETRY', detail, waitMs });
+    try {
+      // Redirects are not followed: the request would carry its credentials to another address.
+      const res = await request(url, {
+        method: 'POST',
+        dispatcher: this.#dispatcher,
+        signal: AbortSignal.any([
+          AbortSignal.timeout(this.#env.REQUEST_TIMEOUT_MS),
+          this.#shutdown,
+        ]),
+        headers: {
+          'content-type': 'application/json',
+          'user-agent': this.#env.HTTP_USER_AGENT,
+          authorization: `Bearer ${this.#env.DELIVERY_API_KEY}`,
+          'idempotency-key': id,
+          'x-extract-timestamp': String(timestamp),
+          'x-extract-signature': signDelivery(this.#env.DELIVERY_SIGNING_SECRET!, {
+            timestamp,
+            deliveryId: id,
+            path: url.pathname,
+            body,
+          }),
+        },
+        body,
+      });
+      const { statusCode } = res;
+      if (statusCode !== 200) {
+        await res.body.dump({ limit: MAX_ACK_BYTES });
+        const detail = `HTTP_${statusCode}`;
+        if (FINAL_STATUSES.includes(statusCode)) return { kind: 'REJECTED', detail };
+        const after = res.headers['retry-after'];
+        return retry(detail, after ? parseRetryAfter(String(after)) * 1000 : 0);
+      }
+      let text = '';
+      for await (const chunk of res.body as AsyncIterable<Buffer>) {
+        text += chunk.toString();
+        if (text.length > MAX_ACK_BYTES) return retry('BAD_ACKNOWLEDGEMENT');
+      }
+      const ack = acknowledgement.safeParse(JSON.parse(text));
+      // Any other page that answers 200 must not count as delivered.
+      if (!ack.success || ack.data.deliveryId !== id) return retry('BAD_ACKNOWLEDGEMENT');
+      return { kind: 'DELIVERED', detail: ack.data.result };
+    } catch (err) {
+      if (err instanceof SyntaxError) return retry('BAD_ACKNOWLEDGEMENT');
+      const { name, code } = err as { name?: string; code?: string };
+      if (code === 'EUNSAFEADDR') return retry('BLOCKED_DESTINATION');
+      return retry(
+        name === 'TimeoutError' || /TIMEOUT/.test(code ?? '') ? 'TIMEOUT' : 'UNREACHABLE',
+      );
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.#dispatcher.destroy();
+  }
+}

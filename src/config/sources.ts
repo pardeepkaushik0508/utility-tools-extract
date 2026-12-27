@@ -36,6 +36,7 @@ export const SOURCES: readonly SourceConfig[] = [
       /^\/rss-feed\/$/,
       /^\/active-examinations\/(?:[a-z0-9-]+\/)?$/,
       /^\/recruitment-tests\/(?:results|answer-keys)\/$/,
+      /^\/uploads\/\d{4}\/\d{2}\/[\w-][\w.-]*\.pdf$/,
     ],
     listings: {
       latest_jobs: '/rss-feed/',
@@ -55,7 +56,7 @@ export const SOURCES: readonly SourceConfig[] = [
     name: 'Haryana Staff Selection Commission',
     type: 'official',
     hostname: 'www.hssc.gov.in',
-    allowedPaths: [/^\/(?:advertisement|result|publicNotice)$/],
+    allowedPaths: [/^\/(?:advertisement|result|publicNotice)$/, /^\/file\/[\w-]+\/[\w-]+$/],
     listings: {
       latest_jobs: '/advertisement',
       results: '/result',

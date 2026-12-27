@@ -1,5 +1,6 @@
 import { notificationSchema, type Notification } from '../validators/notification.schema.ts';
 import type { Category } from '../config/constants.ts';
+import { isComplete } from '../services/coverage.ts';
 import { addConflict, addWarning, sha256 } from './record.ts';
 
 /** Listings that legitimately mix every kind of notice, so a specific title is not a contradiction. */
@@ -11,6 +12,7 @@ const EXPIRING: readonly Category[] = [
   'admissions',
   'corrections',
   'scholarships',
+  'government_schemes',
 ];
 /** Warnings that make a record unsafe to use without a person looking at it. */
 const REVIEW_CODES = new Set([
@@ -20,6 +22,8 @@ const REVIEW_CODES = new Set([
   'AMBIGUOUS_LABEL',
   'DATE_UNPARSED',
   'AI_EXTRACTED',
+  'PDF_UNREADABLE',
+  'AGE_ORDER',
 ]);
 
 export const todayInIndia = (now: number) =>
@@ -142,6 +146,13 @@ function fingerprintOf(r: Notification): string {
   return sha256(JSON.stringify([facts, source.url, source.publishedAt, verification.conflicts]));
 }
 
+/** Official and complete is as far as this service goes; confirming the facts is a person's job. */
+function progress(r: Notification): Notification['verification']['status'] {
+  if (r.extraction.level === 'LISTING') return 'DISCOVERED';
+  if (!isComplete(r)) return 'PARTIAL';
+  return r.verification.evidenceAuthority === 'OFFICIAL' ? 'PENDING_VERIFICATION' : 'EXTRACTED';
+}
+
 /** Validates a record and derives status and fingerprints. Returns null if it breaks the schema. */
 export function finalize(
   input: Notification,
@@ -160,6 +171,9 @@ export function finalize(
   }
   checkDates(r);
   checkVacancies(r);
+  const { minimum, maximum } = r.ageLimit;
+  if (minimum !== null && maximum !== null && minimum > maximum)
+    addWarning(r, 'AGE_ORDER', 'ageLimit', 'The minimum age is above the maximum age.');
   r.extraction.missingFields = missingFields(r);
 
   const end = r.importantDates.applicationEnd;
@@ -173,7 +187,7 @@ export function finalize(
   ) {
     r.verification.status = 'EXPIRED';
   } else {
-    r.verification.status = r.extraction.level === 'DETAIL' ? 'PENDING_VERIFICATION' : 'DISCOVERED';
+    r.verification.status = progress(r);
   }
 
   r.fingerprint = fingerprintOf(r);

@@ -1,12 +1,15 @@
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
+import pg from 'pg';
 import request from 'supertest';
+import { inject } from 'vitest';
 import { MockAgent } from 'undici';
 import { createApp } from '../src/app.ts';
 import { loadEnv } from '../src/config/env.ts';
 import type Anthropic from '@anthropic-ai/sdk';
 import { AiService } from '../src/services/ai.service.ts';
+import { createPool, migrate, type Database } from '../src/services/database.ts';
 import { ExtractionService } from '../src/services/extraction.service.ts';
 import { HttpService } from '../src/services/http.service.ts';
 import { Scheduler } from '../src/services/scheduler.service.ts';
@@ -20,12 +23,46 @@ export const fixture = (name: string) =>
 export const UPSC = 'https://www.upsc.gov.in';
 export const HTML = { headers: { 'content-type': 'text/html; charset=utf-8' } };
 
+const silent = { error: () => {} };
+/** The address of a schema of its own in the test database. */
+export function newDatabase(): string {
+  const url = new URL(inject('databaseUrl'));
+  url.searchParams.set('options', `-csearch_path=t_${randomBytes(8).toString('hex')}`);
+  return url.href;
+}
+/** Its schema exists, without any tables. */
+export async function emptyDatabase(url: string): Promise<pg.Pool> {
+  const schema = /search_path=(\w+)/.exec(decodeURIComponent(url))![1]!;
+  const admin = new pg.Client(inject('databaseUrl'));
+  await admin.connect();
+  await admin.query(`CREATE SCHEMA IF NOT EXISTS ${schema}`);
+  await admin.end();
+  return createPool(url, silent);
+}
+async function prepare(url: string): Promise<pg.Pool> {
+  const pool = await emptyDatabase(url);
+  await migrate(pool);
+  return pool;
+}
+/** Migrates before the first query, so that tests can create a service without waiting for it. */
+export function openDatabase(url: string): Database {
+  let ready: Promise<pg.Pool> | undefined;
+  const pool = () => (ready ??= prepare(url));
+  return {
+    query: async (...args: unknown[]) =>
+      (await pool()).query(...(args as Parameters<pg.Pool['query']>)),
+    connect: async () => (await pool()).connect(),
+    end: async () => (await pool()).end(),
+  } as unknown as Database;
+}
+
 /** The whole service with real HTTP routing, over mocked sources. Unmocked requests fail. */
 export function setup(overrides: Record<string, string> = {}, ai?: Anthropic) {
   const key = newKey();
   const env = loadEnv({
     NODE_ENV: 'test',
-    STATE_FILE: ':memory:',
+    DATABASE_URL: newDatabase(),
+    PDF_EXTRACTION: 'false',
     API_KEY: key,
     MAX_RETRIES: '0',
     RATE_LIMIT_MAX_REQUESTS: '1000',
@@ -39,7 +76,7 @@ export function setup(overrides: Record<string, string> = {}, ai?: Anthropic) {
   const sink = new PassThrough();
   sink.on('data', (c: Buffer) => chunks.push(c.toString()));
   const log = createLogger(env, sink);
-  const store = new Store(env);
+  const store = new Store(env, silent, openDatabase(env.DATABASE_URL));
   const http = new HttpService(env, new AbortController().signal, store, agent);
   const service = new ExtractionService(env, http, store, new AiService(env, store, log, ai), log);
   /** Not started: tests run queued work explicitly with `drain`. */
@@ -53,6 +90,7 @@ export function setup(overrides: Record<string, string> = {}, ai?: Anthropic) {
   return {
     key,
     env,
+    log,
     agent,
     http,
     store,

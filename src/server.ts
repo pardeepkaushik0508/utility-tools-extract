@@ -1,10 +1,13 @@
 import { createApp } from './app.ts';
 import { loadEnv, type Env } from './config/env.ts';
+import { isEnabled, SOURCES } from './config/sources.ts';
 import { AiService } from './services/ai.service.ts';
+import { createPool, migrate } from './services/database.ts';
+import { DeliveryService } from './services/delivery.service.ts';
 import { ExtractionService } from './services/extraction.service.ts';
 import { HttpService } from './services/http.service.ts';
 import { Scheduler } from './services/scheduler.service.ts';
-import { Store } from './services/store.service.ts';
+import { DAY_MS, Store } from './services/store.service.ts';
 import { createLogger } from './utils/logger.ts';
 
 let env: Env;
@@ -17,11 +20,34 @@ try {
 
 const log = createLogger(env);
 const shutdown = new AbortController();
-// Throws, and so stops the start, if the file cannot be opened: without it there is no budget.
-const store = new Store(env);
+const pool = createPool(env.DATABASE_URL, log);
+const store = new Store(env, log, pool);
+// Without the database there is no budget, so the service does not start; the platform tries again.
+try {
+  const applied = await migrate(pool);
+  if (applied.length) log.info({ operation: 'migrate', applied }, 'database migrated');
+  await store.saveSources(
+    SOURCES.map((s) => ({
+      id: s.id,
+      config: { ...s, allowedPaths: s.allowedPaths.map(String) },
+      enabled: isEnabled(s, env),
+    })),
+  );
+  await store.prune();
+} catch (err) {
+  log.error({ err }, 'could not prepare the database');
+  process.exit(1);
+}
 const http = new HttpService(env, shutdown.signal, store);
 const service = new ExtractionService(env, http, store, new AiService(env, store, log), log);
 const scheduler = new Scheduler(service, log);
+const delivery = new DeliveryService(env, store, log, shutdown.signal);
+const deliveries = new Scheduler(delivery, log);
+service.onSaved = () => delivery.onWork?.();
+const pruning = setInterval(() => {
+  store.prune().catch((err: unknown) => log.error({ err }, 'pruning failed'));
+}, DAY_MS);
+pruning.unref();
 const app = createApp(env, service, log);
 
 const server = app.listen(env.PORT, env.HOST, (err) => {
@@ -31,6 +57,7 @@ const server = app.listen(env.PORT, env.HOST, (err) => {
   }
   log.info({ operation: 'start', port: env.PORT, nodeEnv: env.NODE_ENV }, 'listening');
   scheduler.start();
+  deliveries.start();
 });
 server.headersTimeout = 10_000;
 server.requestTimeout = 15_000;
@@ -40,13 +67,13 @@ function stop(reason: string): void {
   if (shutdown.signal.aborted) return;
   log.info({ operation: 'stop', reason }, 'shutting down');
   shutdown.abort();
-  const stopped = scheduler.stop();
+  clearInterval(pruning);
+  const stopped = [scheduler.stop(), deliveries.stop()];
   server.close(
     () =>
-      void Promise.allSettled([stopped, http.close()]).then(() => {
-        store.close();
-        process.exit(process.exitCode ?? 0);
-      }),
+      void Promise.allSettled([...stopped, http.close(), delivery.close()])
+        .then(() => store.close())
+        .finally(() => process.exit(process.exitCode ?? 0)),
   );
   server.closeIdleConnections();
   setTimeout(() => process.exit(1), 10_000).unref();

@@ -36,7 +36,7 @@ describe('read endpoints', () => {
     });
     expect(body(await t.get('/api/v1/sources/upsc/status')).data.enabled).toBe(true);
     const categories = body(await t.get('/api/v1/categories')).data;
-    expect(categories).toHaveLength(16);
+    expect(categories).toHaveLength(17);
     expect(categories.find((c: any) => c.id === 'results').enabledSources).toEqual(['upsc']);
     expect(body(await t.get('/api/v1/statistics')).data).toMatchObject({
       upstreamFetches: 0,
@@ -126,7 +126,7 @@ describe('extraction', () => {
     t.mock(EXAMS, 200, fixture('upsc-exams.html')).delay(50);
     const all = await Promise.all([1, 2, 3, 4].map(() => t.post('/api/v1/extract', extract())));
     expect(all.map((r) => r.status)).toEqual([200, 200, 200, 200]);
-    expect(t.service.statistics().upstreamFetches).toBe(1);
+    expect((await t.service.statistics()).upstreamFetches).toBe(1);
   });
 
   it('filters and pages stored records', async () => {
@@ -194,7 +194,7 @@ describe('upstream failures', () => {
     await t.post('/api/v1/extract', extract());
     const again = await t.post('/api/v1/extract', extract({ category: 'results' }));
     expect(body(again).error.code).toBe('SOURCE_ACCESS_DENIED');
-    expect(t.service.statistics().upstreamFetches).toBe(1);
+    expect((await t.service.statistics()).upstreamFetches).toBe(1);
 
     t.mock('/rss-feed/', 200, fixture('upsc-feed.xml'), {
       headers: { 'content-type': 'application/rss+xml' },
@@ -219,6 +219,7 @@ describe('upstream failures', () => {
     expect([a.status, body(a).error.code]).toEqual([504, 'SOURCE_TIMEOUT']);
 
     const operation = setup({ OPERATION_TIMEOUT_MS: '100' });
+    await operation.store.ping(); // The tables exist before the clock starts.
     operation.mock(EXAMS, 200, fixture('upsc-exams.html')).delay(300);
     const b = await operation.post('/api/v1/extract', extract());
     expect([b.status, body(b).error.code]).toEqual([504, 'OPERATION_TIMEOUT']);
@@ -263,7 +264,7 @@ describe('upstream failures', () => {
       .reply(304);
     const res = body(await t.post('/api/v1/extract', extract()));
     expect(res.meta).toMatchObject({ count: 3, cached: true, stale: false });
-    expect(t.service.statistics().upstreamNotModified).toBe(1);
+    expect((await t.service.statistics()).upstreamNotModified).toBe(1);
   });
 });
 
@@ -311,11 +312,9 @@ describe('sync', () => {
   });
 
   it('needs both the flag and confirmed permission for a restricted source', async () => {
-    expect(
-      setup({ ENABLE_SECONDARY_SOURCES: 'true' }).service.describeSource(
-        setup().service.getSource('sarkariresult-com-cm'),
-      ).enabled,
-    ).toBe(false);
+    const { service } = setup({ ENABLE_SECONDARY_SOURCES: 'true' });
+    const source = await service.describeSource(service.getSource('sarkariresult-com-cm'));
+    expect(source.enabled).toBe(false);
     const t = setup({ PERMISSION_CONFIRMED_SOURCES: 'hssc' });
     t.mock('/result', 200, fixture('hssc-results.html'), HTML, 'https://www.hssc.gov.in');
     const res = body(await t.post('/api/v1/extract', { sourceId: 'hssc', category: 'results' }));

@@ -1,6 +1,6 @@
 # API reference
 
-Base path `/api/v1`. Every endpoint except `/health` needs:
+Base path `/api/v1`. Every endpoint except `/health` and `/ready` needs:
 
 ```
 Authorization: Bearer <API_KEY>
@@ -19,7 +19,8 @@ Keys are never accepted in the query string. Unknown fields and query parameters
 
 | Method and path | Purpose | Contacts a source |
 |---|---|---|
-| `GET /health` | `{"status":"ok"}`, public | No |
+| `GET /health` | `{"status":"ok"}`: the process runs. Public | No |
+| `GET /ready` | `{"status":"ready"}`, or 503 while the database is away. Public | No |
 | `GET /api/v1/status` | Service state and enabled sources | No |
 | `GET /api/v1/sources` | All registered sources with permission and health | No |
 | `GET /api/v1/sources/:sourceId/status` | Health of one source | No |
@@ -31,8 +32,17 @@ Keys are never accepted in the query string. Unknown fields and query parameters
 | `POST /api/v1/sync` | Extract across sources and report changes | If not cached |
 | `POST /api/v1/signals` | Queue a refresh because there is news | Later, from the queue |
 | `GET /api/v1/statistics` | Budget, queue, coverage, health and the reason for each request | No |
+| `GET /api/v1/budget` | Requests used and left in the rolling 24 hours | No |
+| `GET /api/v1/coverage` | Sources, records and pending work per category | No |
+| `GET /api/v1/queue` | Waiting jobs, the 50 most urgent in detail | No |
+| `GET /api/v1/sync/status` | Last and next synchronization, health of each source | No |
+| `GET /api/v1/verification/pending` | Records a person still has to check; query as for `/notifications` | No |
+| `GET /api/v1/deliveries` | Deliveries to UtilityTools by state, and the latest problems | No |
+| `GET /api/v1/errors`, `GET /api/v1/history` | Latest failures, or all operations, with duration. Query: `limit` (1–200, default 50) | No |
+| `POST /api/v1/process-pending` | Run queued jobs now. Body: `maxJobs` (1–40, default 10) | **Yes**, if jobs need it |
+| `POST /api/v1/deliveries/retry` | Queue rejected and given-up deliveries again. Body: `{}` | No |
 
-Any call that would contact a source is subject to the request budget. `GET /notifications` costs nothing, survives restarts and keeps the newest 1,000 records; poll it as often as you like.
+Any call that would contact a source is subject to the request budget. `GET /notifications` costs nothing, survives restarts and keeps the newest 20,000 records; poll it as often as you like.
 
 ### GET /api/v1/notifications
 
@@ -96,10 +106,12 @@ For authorised webhooks, a source's own update signal, and administrators. Uses 
 | Field | Content |
 |---|---|
 | `requestBudget` | `maximumPer24Hours`, `consumed`, `remaining`, `reservedForUrgent`, `nextRequestAt`, `nextUrgentRequestAt` |
-| `synchronization` | `nextEligibleAt` (null: nothing to do), `lastSuccessfulAt`, `queuedListings`, `missingDetailPages`, `queuedDeadlineChecks` |
+| `synchronization` | `nextEligibleAt` (null: nothing to do), `lastSuccessfulAt`, `queuedListings`, `missingDetailPages`, `pendingDocuments`, `queuedDeadlineChecks` |
 | `notifications` | `total`, `complete`, `pending`, `byStatus`, `byCategory` (`records`, `complete`, `withDetails`) |
 | `cachedPages`, `storedRecords`, `duplicateRequestsPrevented` | Totals |
 | `ai` | `state` (`READY`, `OFF`, `NO_API_KEY`), `calls`, `resultsReused`, `processedRecords`, `queued` |
+| `sources`, `categories`, `delivery` | Totals |
+| `performance` | Time per phase since start (network, parsing, pdf, ai, database, delivery), and operations of the last 24 hours |
 | `sourceHealth` | Health of every source |
 | `recentRequests` | Every external request of the last 24 hours: time, source, path, `kind` (`INITIAL`, `REDIRECT`, `RETRY`), `outcome`, `reason` and its `explanation` |
 
@@ -107,7 +119,7 @@ For authorised webhooks, a source's own update signal, and administrators. Uses 
 
 ## Categories
 
-`latest_jobs`, `recruitment`, `results`, `admit_cards`, `answer_keys`, `admissions`, `exam_notifications`, `exam_dates`, `notifications`, `syllabus`, `corrections`, `merit_lists`, `counselling`, `document_verification`, `job_updates`, `scholarships`
+`latest_jobs`, `recruitment`, `results`, `admit_cards`, `answer_keys`, `admissions`, `exam_notifications`, `exam_dates`, `notifications`, `syllabus`, `corrections`, `merit_lists`, `counselling`, `document_verification`, `job_updates`, `scholarships`, `government_schemes`
 
 All are valid identifiers, but only some have a source today; `GET /categories` shows which. Others answer `422 CATEGORY_NOT_SUPPORTED`.
 
@@ -141,7 +153,7 @@ Schema: `src/validators/notification.schema.ts`. Structure only, with invented v
   "applicationFees": { "general": { "amount": 100, "currency": "INR", "raw": "₹ 100/-" }, "other": [], "paymentMethods": [], "exemptions": [] },
   "importantLinks": { "notificationPdf": null, "other": [{ "label": "…", "url": "…", "official": false }] },
   "source": { "id": "upsc", "type": "official", "url": "…", "listingUrl": "…", "fetchedAt": "…", "publishedAt": null },
-  "extraction": { "level": "LISTING", "missingFields": ["totalVacancies"] },
+  "extraction": { "level": "LISTING", "pdf": "NONE", "missingFields": ["totalVacancies"] },
   "verification": { "status": "DISCOVERED", "evidenceAuthority": "OFFICIAL", "lastVerifiedAt": null, "warnings": [], "conflicts": [], "evidence": [] },
   "listingFingerprint": "…",
   "fingerprint": "…"
@@ -161,12 +173,16 @@ All keys are always present. Other fields: `description`, `department`, `examina
 | Status | Set when |
 |---|---|
 | `DISCOVERED` | Listing data only |
-| `PENDING_VERIFICATION` | Detail page read, nothing doubtful |
-| `NEEDS_REVIEW` | Conflict, impossible date order, unreadable date, doubtful category, or a value found by AI |
+| `PARTIAL` | Details read, but essentials of the category are missing |
+| `EXTRACTED` | Essentials read from an unofficial source |
+| `PENDING_VERIFICATION` | Essentials read from an official source, nothing doubtful |
+| `NEEDS_REVIEW` | Conflict, impossible date order, unreadable date or document, doubtful category, or a value found by AI |
 | `EXPIRED` | The application deadline has passed |
 | `VERIFIED`, `REJECTED` | Reserved for UtilityTools; this service never sets them |
 
 `evidenceAuthority` says whether the page itself was official. It is not a verification.
+
+**Documents.** `extraction.pdf` is `NONE`, `READ` or `UNREADABLE`. Evidence from a document ends in `#page=<number>`. See [PDF_EXTRACTION.md](PDF_EXTRACTION.md).
 
 **AI.** A field found by AI has an `AI_EXTRACTED` warning naming it and the quoted text in `evidence`. The quote was checked word for word against the saved page.
 
@@ -186,7 +202,7 @@ All keys are always present. Other fields: `description`, `department`, `examina
 | 429 | `RATE_LIMITED` |
 | 500 | `INTERNAL_ERROR` |
 | 502 | `SOURCE_ACCESS_DENIED`, `SOURCE_UNAVAILABLE`, `SOURCE_BAD_RESPONSE`, `SOURCE_PARSER_CHANGED`, `SOURCE_VALIDATION_FAILED`, `BLOCKED_DESTINATION`, `ALL_SOURCES_FAILED` |
-| 503 | `REQUEST_BUDGET_EXHAUSTED`, `SOURCE_RATE_LIMITED`, `SOURCE_CIRCUIT_OPEN`, `SERVICE_BUSY`, `NO_ACTIVE_SOURCES`, `SHUTTING_DOWN` |
+| 503 | `STORAGE_UNAVAILABLE`, `REQUEST_BUDGET_EXHAUSTED`, `SOURCE_RATE_LIMITED`, `SOURCE_CIRCUIT_OPEN`, `SERVICE_BUSY`, `NO_ACTIVE_SOURCES`, `SHUTTING_DOWN` |
 | 504 | `SOURCE_TIMEOUT`, `OPERATION_TIMEOUT` |
 
 `Retry-After` is sent when the wait is known. 201 and 202 are not used: queued work is reported by `/statistics`.

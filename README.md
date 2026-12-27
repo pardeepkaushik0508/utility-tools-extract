@@ -4,19 +4,19 @@ A small API that reads approved public government notification pages and returns
 
 - **Off by default.** No source is contacted until you enable it.
 - **Never guesses.** Unclear or contradictory facts are returned as `null` with the original text kept.
-- **Frugal.** At most 40 external requests in any 24 hours, sent only for a recorded reason. Saved pages, records and the request history survive restarts.
+- **Frugal.** At most 40 external requests in any 24 hours, sent only for a recorded reason. Saved pages, records and the request history are kept in PostgreSQL and survive restarts and redeploys.
 - **Closed.** Callers choose a source id and a category, never a URL.
 
 ## Quick start
 
-Needs Node.js 24. Commands are the same in PowerShell and Linux unless shown.
+Needs Node.js 24 and PostgreSQL 14 or later. Commands are the same in PowerShell and Linux unless shown.
 
 ```
 npm ci
 npm run generate-secret
 ```
 
-Copy `.env.example` to `.env` (`Copy-Item .env.example .env` or `cp .env.example .env`), then paste the generated value after `API_KEY=`.
+Copy `.env.example` to `.env` (`Copy-Item .env.example .env` or `cp .env.example .env`), then paste the generated value after `API_KEY=` and set `DATABASE_URL` to an empty database.
 
 ```
 npm run verify-config
@@ -50,7 +50,8 @@ Reasons and evidence: [docs/SOURCE_REVIEW.md](docs/SOURCE_REVIEW.md).
 | `npm run dev` | Development server with reload |
 | `npm run build`, `npm start` | Compile to `dist/`, run it |
 | `npm run verify` | Type-check, lint, all tests, build |
-| `npm test`, `test:unit`, `test:integration`, `test:security`, `test:coverage` | Tests (never touch the network) |
+| `npm test`, `test:unit`, `test:integration`, `test:security`, `test:coverage` | Tests (never touch the internet; they start their own temporary PostgreSQL) |
+| `npm run migrate` | Create or update the tables (the server also does this at start) |
 | `npm run lint`, `typecheck`, `format` | Code checks |
 | `npm run generate-secret` | Print a new API key |
 | `npm run verify-config` | Validate environment variables and list enabled sources |
@@ -65,7 +66,19 @@ Reasons and evidence: [docs/SOURCE_REVIEW.md](docs/SOURCE_REVIEW.md).
 - [Source review](docs/SOURCE_REVIEW.md)
 - [Render deployment](docs/RENDER_DEPLOYMENT.md)
 - [UtilityTools integration](docs/UTILITYTOOLS_INTEGRATION.md)
+- [Receiver for UtilityTools](integrations/utilitytools/README.md)
 - [Troubleshooting](docs/TROUBLESHOOTING.md)
-- [Test report](docs/TEST_REPORT.md)
-- [Final audit](docs/FINAL_AUDIT.md)
 - [Prompt for integrating the main application](CLAUDE_UTILITYTOOLS_INTEGRATION_PROMPT.md)
+
+Reports:
+
+- [Phase 2 audit](docs/PHASE_2_AUDIT.md), with the before and after table
+- [Request budget](docs/REQUEST_BUDGET.md)
+- [Data coverage](docs/DATA_COVERAGE.md)
+- [AI extraction](docs/AI_EXTRACTION.md)
+- [PDF extraction](docs/PDF_EXTRACTION.md)
+- [Performance](docs/PERFORMANCE_REPORT.md)
+- [Security review](docs/SECURITY_REVIEW.md)
+- [Deployment readiness](docs/DEPLOYMENT_READINESS.md)
+- [Test report](docs/TEST_REPORT.md)
+- [Final audit of phase 1](docs/FINAL_AUDIT.md)

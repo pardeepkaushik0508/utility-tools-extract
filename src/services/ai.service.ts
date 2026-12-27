@@ -55,36 +55,39 @@ export class AiService {
   #hash = (text: string) => sha256(`${PROMPT_VERSION}|${this.#env.AI_MODEL}|${text}`);
 
   /** The stored answer for this exact text, or undefined if it was never read. */
-  known(text: string): PageFacts | null | undefined {
-    const stored = this.#store.aiResult(this.#hash(text));
+  async known(text: string): Promise<PageFacts | null | undefined> {
+    const stored = await this.#store.aiResult(this.#hash(text));
     if (!stored) return undefined;
     return pageFacts.safeParse(stored.facts).data ?? null;
   }
 
   /** Records that this text gives no usable answer, so it is not paid for again. */
-  giveUp(text: string): void {
-    this.#store.saveAiResult(this.#hash(text), this.#env.AI_MODEL, null);
+  async giveUp(text: string): Promise<void> {
+    await this.#store.saveAiResult(this.#hash(text), this.#env.AI_MODEL, null);
   }
 
   async read(text: string): Promise<void> {
-    if (this.known(text) !== undefined) {
-      this.#store.count('aiResultsReused');
+    if ((await this.known(text)) !== undefined) {
+      await this.#store.count('aiResultsReused');
       return;
     }
     if (!this.#client) throw new Error('AI extraction is not configured');
     if (text.length > MAX_TEXT_CHARS) return this.giveUp(text);
-    this.#store.count('aiCalls');
+    await this.#store.count('aiCalls');
     const started = Date.now();
-    const response = await this.#client.beta.messages.parse({
-      model: this.#env.AI_MODEL,
-      max_tokens: 16_000,
-      // If a safety classifier declines the request, the API retries it on another model.
-      betas: ['server-side-fallback-2026-07-01'],
-      fallbacks: 'default',
-      system: SYSTEM,
-      messages: [{ role: 'user', content: text }],
-      output_config: { effort: 'medium', format: betaZodOutputFormat(pageFacts) },
-    });
+    const client = this.#client;
+    const response = await this.#store.timings.time('ai', () =>
+      client.beta.messages.parse({
+        model: this.#env.AI_MODEL,
+        max_tokens: 16_000,
+        // If a safety classifier declines the request, the API retries it on another model.
+        betas: ['server-side-fallback-2026-07-01'],
+        fallbacks: 'default',
+        system: SYSTEM,
+        messages: [{ role: 'user', content: text }],
+        output_config: { effort: 'medium', format: betaZodOutputFormat(pageFacts) },
+      }),
+    );
     this.#log.info(
       {
         operation: 'ai',
@@ -98,6 +101,6 @@ export class AiService {
     if (response.stop_reason !== 'end_turn' || !response.parsed_output) {
       throw new Error(`AI returned no usable output (${response.stop_reason})`);
     }
-    this.#store.saveAiResult(this.#hash(text), this.#env.AI_MODEL, response.parsed_output);
+    await this.#store.saveAiResult(this.#hash(text), this.#env.AI_MODEL, response.parsed_output);
   }
 }

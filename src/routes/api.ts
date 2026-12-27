@@ -57,25 +57,23 @@ export function apiRouter(env: Env, service: ExtractionService): Router {
     send(res, {
       service: SERVICE_NAME,
       apiVersion: API_VERSION,
-      startedAt: service.statistics().startedAt,
+      startedAt: service.startedAt(),
       cacheEnabled: env.CACHE_ENABLED,
       cacheTtlSeconds: env.CACHE_TTL_SECONDS,
       sources: { registered: SOURCES.length, enabled: enabled.map((s) => s.id) },
     });
   });
 
-  get('/sources', (req, res) => {
+  get('/sources', async (req, res) => {
     parse(noInput, req.query);
-    send(
-      res,
-      SOURCES.map((s) => service.describeSource(s)),
-    );
+    send(res, await Promise.all(SOURCES.map((s) => service.describeSource(s))));
   });
 
-  get('/sources/:sourceId/status', (req, res) => {
+  get('/sources/:sourceId/status', async (req, res) => {
     parse(noInput, req.query);
     const { sourceId } = parse(sourceParams, req.params);
-    const { id, enabled, permission, health } = service.describeSource(service.getSource(sourceId));
+    const source = await service.describeSource(service.getSource(sourceId));
+    const { id, enabled, permission, health } = source;
     send(res, { id, enabled, permission, health });
   });
 
@@ -101,14 +99,14 @@ export function apiRouter(env: Env, service: ExtractionService): Router {
     );
   });
 
-  get('/notifications', (req, res) => {
-    const { records, nextCursor } = service.list(parse(schemas.list, req.query));
+  get('/notifications', async (req, res) => {
+    const { records, nextCursor } = await service.list(parse(schemas.list, req.query));
     send(res, records, { cached: true, stale: records.some(service.isExpired), nextCursor });
   });
 
-  get('/notifications/:id', (req, res) => {
+  get('/notifications/:id', async (req, res) => {
     parse(noInput, req.query);
-    const record = service.find(parse(recordParams, req.params).id);
+    const record = await service.find(parse(recordParams, req.params).id);
     send(res, record, { cached: true, stale: service.isExpired(record) });
   });
 
@@ -130,14 +128,49 @@ export function apiRouter(env: Env, service: ExtractionService): Router {
     });
   });
 
-  post('/signals', (req, res) => {
+  post('/signals', async (req, res) => {
     parse(noInput, req.query);
-    send(res, service.signal(parse(schemas.signal, req.body)));
+    send(res, await service.signal(parse(schemas.signal, req.body)));
   });
 
-  get('/statistics', (req, res) => {
+  const report = (path: string, read: () => Promise<unknown>) =>
+    get(path, async (req, res) => {
+      parse(noInput, req.query);
+      send(res, await read());
+    });
+  report('/statistics', () => service.statistics());
+  report('/budget', () => service.budget());
+  report('/coverage', () => service.coverage());
+  report('/queue', () => service.queue());
+  report('/sync/status', () => service.syncStatus());
+  report('/deliveries', () => service.deliveries());
+
+  get('/errors', async (req, res) => {
+    send(res, await service.errors(parse(schemas.recent, req.query).limit));
+  });
+  get('/history', async (req, res) => {
+    send(res, await service.history(parse(schemas.recent, req.query).limit));
+  });
+
+  // Everything a person still has to look at; VERIFIED and REJECTED are never set here.
+  get('/verification/pending', async (req, res) => {
+    const { records, nextCursor } = await service.list(parse(schemas.list, req.query), [
+      'PARTIAL',
+      'EXTRACTED',
+      'PENDING_VERIFICATION',
+      'NEEDS_REVIEW',
+    ]);
+    send(res, records, { cached: true, stale: records.some(service.isExpired), nextCursor });
+  });
+
+  post('/process-pending', async (req, res) => {
     parse(noInput, req.query);
-    send(res, service.statistics());
+    send(res, await service.processPending(parse(schemas.process, req.body ?? {}).maxJobs));
+  });
+  post('/deliveries/retry', async (req, res) => {
+    parse(noInput, req.query);
+    parse(noInput, req.body ?? {});
+    send(res, await service.retryDeliveries());
   });
 
   return router;

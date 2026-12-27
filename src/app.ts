@@ -31,6 +31,11 @@ export function createApp(env: Env, service: ExtractionService, log: Logger): Ex
   app.get('/health', (_req, res) => {
     res.json({ status: 'ok' });
   });
+  // Health says the process runs; ready says it can also reach its database.
+  app.get('/ready', async (_req, res) => {
+    await service.ready();
+    res.json({ status: 'ready' });
+  });
   app.use('/api/v1', authenticate(env), limitRequests(env), apiRouter(env, service));
   app.use(() => {
     throw new AppError('NOT_FOUND', 404, 'No such endpoint.');

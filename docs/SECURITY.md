@@ -7,7 +7,7 @@ No service is completely secure. This describes what is in place, what is not, a
 - One bearer key: 32 random bytes from `npm run generate-secret`. Startup fails if it is missing, short or not random-looking.
 - Compared as SHA-256 digests in constant time.
 - Valid keys are checked before failed attempts are throttled, so an attacker behind the same proxy cannot lock UtilityTools out.
-- There is no request signing. A stolen key works until it is rotated; TLS and secrecy of the key are the protection.
+- Requests to this API are not signed. A stolen key works until it is rotated; TLS and secrecy of the key are the protection.
 
 **Rotation without downtime**
 
@@ -18,6 +18,15 @@ No service is completely secure. This describes what is in place, what is not, a
 
 If a key has leaked, skip step 2's overlap: replace `API_KEY` at once.
 
+## Delivery to UtilityTools
+
+- Off until `DELIVERY_URL`, `DELIVERY_API_KEY` and `DELIVERY_SIGNING_SECRET` are all set. The address must be `https://` with a host name; private addresses are refused at connection and redirects are not followed.
+- Each request carries a bearer key and an HMAC-SHA256 signature over time, delivery id, path and body. The receiver accepts it for 300 seconds and applies a delivery id once.
+- The secrets must differ from each other and from `API_KEY`. The receiver accepts the previous ones during a change.
+- Only a strict acknowledgement naming the same delivery counts. This service has no access to the UtilityTools database.
+
+Contract and secret rotation: [integrations/utilitytools](../integrations/utilitytools/README.md).
+
 ## Outbound requests (SSRF)
 
 - Callers cannot supply URLs, headers, cookies or proxies.
@@ -27,7 +36,7 @@ If a key has leaked, skip step 2's overlap: replace `API_KEY` at once.
 
 ## Untrusted content
 
-- Only HTML and XML types are accepted; binary data is refused; PDFs are linked, never downloaded.
+- Only HTML and XML types are accepted for pages. PDFs are accepted only where a source's rules allow the path, and are read in a separate thread with limits; see [PDF_EXTRACTION.md](PDF_EXTRACTION.md).
 - Size is limited before and after decompression.
 - Markup depth (200) and node count (100,000) are checked before any selector runs.
 - Scripts are never executed. Output is plain text with control and direction-override characters removed.
@@ -37,7 +46,7 @@ If a key has leaked, skip step 2's overlap: replace `API_KEY` at once.
 ## AI
 
 - Page text is sent to the Anthropic API when `AI_EXTRACTION` is on and a key is set. It is public notification text; no credentials or caller data are included. The default model requires Anthropic's 30-day data retention.
-- The text is passed as untrusted data. The model has no tools, its answer must match a schema, and no request is ever made because of it: links it names are only stored, and only on government domains.
+- The text is passed as untrusted data. The model has no tools, its answer must match a schema, and no request is ever made because of it: links it names are only stored, and only on government domains. The text of official PDFs is sent too.
 - The API address is fixed in code, and the key is scrubbed from logs.
 
 ## Limits
@@ -64,7 +73,7 @@ Logs are JSON with method, path, status, duration, source and error code. Query 
 
 ## Remaining risks
 
-- API rate limits are per process and reset on restart. The request budget and source health do not, unless `STATE_FILE` is lost.
+- API rate limits are per process and reset on restart. The request budget and source health do not, unless the database is lost.
 - `TRUST_PROXY_HOPS=1` assumes one proxy hop on Render. If that is wrong, failed logins are grouped by the wrong address. Successful logins are unaffected.
 - An official site that is itself compromised could publish false facts that pass every check. Human review before publishing remains necessary.
 - Render's outbound addresses are shared; a source may block them because of other tenants.

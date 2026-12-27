@@ -69,7 +69,7 @@ const FEE_LABELS = [
   ['ph', /^(?:ph|pwd|pwbd|divyang)$/],
 ] as const;
 
-function applyFee(record: Notification, label: string, value: string): void {
+export function applyFee(record: Notification, label: string, value: string): void {
   if (!/\d|nil|no fee|free|exempt/i.test(value)) return;
   const tokens = label
     .toLowerCase()
@@ -87,7 +87,7 @@ function applyFee(record: Notification, label: string, value: string): void {
   if (/exempt/i.test(value)) record.applicationFees.exemptions.push(clean(`${label}: ${value}`));
 }
 
-function applyAges(record: Notification, lines: string[]): void {
+export function applyAges(record: Notification, lines: string[]): void {
   const found = { minimum: new Set<number>(), maximum: new Set<number>() };
   for (const line of lines) {
     const m = /^(minimum|maximum) age\s*:\s*(.*)$/i.exec(line);
@@ -123,10 +123,12 @@ const VACANCY_COLUMNS = [
   ['st', /^st$/],
   ['total', /^(?:total(?: posts?)?|no\.? of posts?|(?:number of )?vacanc(?:y|ies)|posts?)$/],
 ] as const;
+export const isVacancyColumn = (header: string) =>
+  VACANCY_COLUMNS.some(([, re]) => re.test(header));
 const toCount = (cell: string) =>
   /^\d[\d,]*$/.test(cell) ? Number(cell.replaceAll(',', '')) : null;
 
-function applyVacancyTable(record: Notification, header: string[], rows: string[][]): void {
+export function applyVacancyTable(record: Notification, header: string[], rows: string[][]): void {
   const columns = header.map((h) => VACANCY_COLUMNS.find(([, re]) => re.test(h))?.[0]);
   for (const cells of rows) {
     const post = cells[0];

@@ -348,9 +348,10 @@ describe('secrets', () => {
 
 describe('environment', () => {
   const key = newKey();
+  const DATABASE_URL = 'postgresql://user:secret-pw@db.example/extract';
 
   it('defaults to every source disabled', () => {
-    expect(loadEnv({ API_KEY: key })).toMatchObject({
+    expect(loadEnv({ API_KEY: key, DATABASE_URL })).toMatchObject({
       ENABLE_OFFICIAL_SOURCES: false,
       ENABLE_SECONDARY_SOURCES: false,
       PERMISSION_CONFIRMED_SOURCES: [],
@@ -372,11 +373,33 @@ describe('environment', () => {
   ])('refuses a bad %s without printing it', (name, raw) => {
     let message = '';
     try {
-      loadEnv(raw);
+      loadEnv({ DATABASE_URL, ...raw });
     } catch (err) {
       message = (err as Error).message;
     }
     expect(message).toContain(name);
     expect(message).not.toContain(key);
+    expect(message).not.toContain('secret-pw');
+  });
+
+  it.each([
+    'http://utilitytools.example/in',
+    'https://127.0.0.1/in',
+    'https://[::1]/in',
+    'https://localhost/in',
+    'https://user:pw@utilitytools.example/in',
+    'https://utilitytools.example:8443/in',
+    'https://utilitytools.example/in?next=x',
+  ])('refuses to deliver to %s', (DELIVERY_URL) => {
+    const env = {
+      API_KEY: key,
+      DATABASE_URL,
+      DELIVERY_API_KEY: newKey(),
+      DELIVERY_SIGNING_SECRET: newKey(),
+    };
+    expect(() => loadEnv({ ...env, DELIVERY_URL })).toThrow('DELIVERY_URL');
+    expect(loadEnv({ ...env, DELIVERY_URL: 'https://utilitytools.example/in' })).toBeDefined();
+    expect(() => loadEnv({ ...env, DELIVERY_URL: '' })).toThrow('belong together');
+    expect(() => loadEnv({ ...env, DELIVERY_API_KEY: key })).toThrow('DELIVERY');
   });
 });

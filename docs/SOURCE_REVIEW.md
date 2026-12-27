@@ -11,6 +11,12 @@ Reviewed 27 December 2026 with a handful of spaced requests per site. A page ans
 | `nta` nta.ac.in | Yes | No `robots.txt`; no policy found on the home page | No adapter: large (764 KB) page, policy unclear |
 | `sarkariresult-com` | Not contacted | Earlier tests: HTTP 403 | Blocked in code; cannot be enabled by configuration |
 
+The Phase 2 work contacted no source. All of them stay off until permission is recorded here.
+
+Since then the adapters may also fetch notices as PDFs: UPSC from `/uploads/<year>/<month>/`, HSSC from `/file/`. Permission has to cover this.
+
+Categories without any reviewed source: `recruitment`, `exam_dates`, `corrections`, `merit_lists`, `counselling`, `document_verification`, `job_updates`, `scholarships`, `government_schemes`.
+
 ## Enabling
 
 | To enable | Set |

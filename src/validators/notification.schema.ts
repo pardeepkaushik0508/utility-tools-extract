@@ -110,11 +110,15 @@ export const notificationSchema = z.strictObject({
   }),
   extraction: z.strictObject({
     level: z.enum(['LISTING', 'DETAIL']),
+    /** Whether the official document's text is part of this record. */
+    pdf: z.enum(['NONE', 'READ', 'UNREADABLE']),
     missingFields: z.array(z.string()),
   }),
   verification: z.strictObject({
     status: z.enum([
       'DISCOVERED',
+      'PARTIAL',
+      'EXTRACTED',
       'PENDING_VERIFICATION',
       'VERIFIED',
       'NEEDS_REVIEW',

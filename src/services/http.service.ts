@@ -5,10 +5,13 @@ import { Agent, request, type Dispatcher } from 'undici';
 import type { Env } from '../config/env.ts';
 import type { SourceConfig } from '../config/sources.ts';
 import { createSafeLookup } from '../security/network-guard.ts';
+import { readPdf } from '../extractors/pdf.extractor.ts';
 import { assertAllowedUrl } from '../security/url-guard.ts';
 import { AppError } from '../utils/errors.ts';
 import type { Intent, RequestKind, Store } from './store.service.ts';
 
+/** Some servers label every download as a plain file, so the signature decides for documents. */
+const PDF_TYPES = new Set(['application/pdf', 'application/octet-stream']);
 const CONTENT_TYPES = new Set([
   'text/html',
   'application/xhtml+xml',
@@ -29,6 +32,9 @@ export interface Validators {
 }
 export type FetchResult =
   ({ notModified: false; body: string } & Validators) | { notModified: true };
+type RawResult =
+  ({ notModified: false; body: string | Buffer } & Validators) | { notModified: true };
+type Expected = 'markup' | 'pdf';
 
 const header = (h: Dispatcher.ResponseData['headers'], name: string): string | null => {
   const v = h[name];
@@ -78,7 +84,7 @@ export class HttpService {
     const spacing = this.#env.NODE_ENV === 'test' ? 0 : source.minIntervalMs;
     const giveUpAt = Date.now() + 2 * this.#env.REQUEST_TIMEOUT_MS;
     for (;;) {
-      const r = this.#store.reserve(source.id, url.pathname, kind, intent, spacing);
+      const r = await this.#store.reserve(source.id, url.pathname, kind, intent, spacing);
       if (r.state === 'GRANTED') return r.id;
       if (r.state === 'ALREADY_SAVED') {
         throw new AppError('ALREADY_SAVED', 503, 'Another worker has just saved this page.', 1);
@@ -104,11 +110,15 @@ export class HttpService {
     url: string,
     known?: Validators,
     intent: Intent = { reason: 'FIRST_FETCH', key: url, since: Infinity },
+    expected: Expected = 'markup',
   ): Promise<FetchResult> {
     const started = Date.now();
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.#follow(source, url, known, intent, attempt > 0);
+        const result = await this.#follow(source, url, known, intent, attempt > 0, expected);
+        if (result.notModified) return result;
+        const { body } = result;
+        return { ...result, body: typeof body === 'string' ? body : await this.#pdfToText(body) };
       } catch (err) {
         const failure = this.#classify(err);
         const delay = 500 * 2 ** attempt + Math.random() * 250;
@@ -128,6 +138,19 @@ export class HttpService {
     }
   }
 
+  /** Documents are kept as text, which is all that is used of them. */
+  async #pdfToText(bytes: Buffer): Promise<string> {
+    const { MAX_PDF_PAGES, PDF_TIMEOUT_MS, PDF_MEMORY_MB } = this.#env;
+    const pdf = await this.#store.timings.time('pdf', () =>
+      readPdf(bytes, {
+        maxPages: MAX_PDF_PAGES,
+        timeoutMs: PDF_TIMEOUT_MS,
+        memoryMb: PDF_MEMORY_MB,
+      }),
+    );
+    return JSON.stringify(pdf);
+  }
+
   /** Every hop is its own request, with its own ledger entry and timeout. */
   async #follow(
     source: SourceConfig,
@@ -135,17 +158,20 @@ export class HttpService {
     known: Validators | undefined,
     intent: Intent,
     isRetry: boolean,
-  ): Promise<FetchResult> {
+    expected: Expected,
+  ): Promise<RawResult> {
     let url = assertAllowedUrl(source, start);
     for (let hop = 0; ; hop++) {
       const kind = hop ? 'REDIRECT' : isRetry ? 'RETRY' : 'INITIAL';
       const id = await this.#reserve(source, url, kind, intent);
       let outcome = 'FAILED';
-      let next: URL | FetchResult;
+      let next: URL | RawResult;
       try {
-        next = await this.#send(source, url, known, hop, (status) => (outcome = `HTTP ${status}`));
+        next = await this.#store.timings.time('network', () =>
+          this.#send(source, url, known, hop, expected, (status) => (outcome = `HTTP ${status}`)),
+        );
       } finally {
-        this.#store.finish(id, outcome);
+        await this.#store.finish(id, outcome);
       }
       if (!(next instanceof URL)) return next;
       url = next;
@@ -158,8 +184,9 @@ export class HttpService {
     url: URL,
     known: Validators | undefined,
     hop: number,
+    expected: Expected,
     onStatus: (status: number) => void,
-  ): Promise<URL | FetchResult> {
+  ): Promise<URL | RawResult> {
     const signal = AbortSignal.any([
       AbortSignal.timeout(this.#env.REQUEST_TIMEOUT_MS),
       this.#shutdown,
@@ -169,7 +196,10 @@ export class HttpService {
       signal,
       headers: {
         'user-agent': this.#env.HTTP_USER_AGENT,
-        accept: 'text/html,application/xhtml+xml,application/rss+xml,application/xml;q=0.9',
+        accept:
+          expected === 'pdf'
+            ? 'application/pdf'
+            : 'text/html,application/xhtml+xml,application/rss+xml,application/xml;q=0.9',
         'accept-encoding': 'gzip, br',
         ...(known?.etag && { 'if-none-match': known.etag }),
         ...(known?.lastModified && { 'if-modified-since': known.lastModified }),
@@ -177,7 +207,7 @@ export class HttpService {
     });
     const status = res.statusCode;
     onStatus(status);
-    if (status === 200) return await this.#readBody(res);
+    if (status === 200) return await this.#readBody(res, expected);
 
     await res.body.dump({ limit: 65536 });
     if (status === 304 && known) return { notModified: true };
@@ -213,8 +243,9 @@ export class HttpService {
     throw new AppError('SOURCE_BAD_RESPONSE', 502, `Unexpected source status (HTTP ${status}).`);
   }
 
-  async #readBody(res: Dispatcher.ResponseData): Promise<FetchResult> {
-    const max = this.#env.MAX_HTML_BYTES;
+  async #readBody(res: Dispatcher.ResponseData, expected: Expected): Promise<RawResult> {
+    const isPdf = expected === 'pdf';
+    const max = isPdf ? this.#env.MAX_PDF_BYTES : this.#env.MAX_HTML_BYTES;
     const reject = (message: string): never => {
       res.body.on('error', () => {}).destroy();
       throw new AppError('SOURCE_BAD_RESPONSE', 502, message);
@@ -222,7 +253,8 @@ export class HttpService {
 
     const contentType = header(res.headers, 'content-type') ?? '';
     const mime = contentType.split(';')[0]!.trim().toLowerCase();
-    if (!CONTENT_TYPES.has(mime)) reject('The source returned an unexpected content type.');
+    if (!(isPdf ? PDF_TYPES : CONTENT_TYPES).has(mime))
+      reject('The source returned an unexpected content type.');
     const encoding = (header(res.headers, 'content-encoding') ?? 'identity').trim().toLowerCase();
     const inflate = inflaters[encoding];
     if (encoding !== 'identity' && !inflate) reject('The source used an unsupported encoding.');
@@ -243,6 +275,14 @@ export class HttpService {
         reject('The response could not be decompressed within the size limit.');
       }
     }
+    const validators = {
+      etag: header(res.headers, 'etag'),
+      lastModified: header(res.headers, 'last-modified'),
+    };
+    if (isPdf) {
+      if (!bytes.subarray(0, 5).equals(Buffer.from('%PDF-'))) reject('The document is not a PDF.');
+      return { notModified: false, body: bytes, ...validators };
+    }
     if (bytes.includes(0)) reject('The source returned binary content.');
 
     const charset = /charset=["']?([\w-]+)/i.exec(contentType)?.[1] ?? 'utf-8';
@@ -252,12 +292,7 @@ export class HttpService {
     } catch {
       decoder = new TextDecoder();
     }
-    return {
-      notModified: false,
-      body: decoder.decode(bytes),
-      etag: header(res.headers, 'etag'),
-      lastModified: header(res.headers, 'last-modified'),
-    };
+    return { notModified: false, body: decoder.decode(bytes), ...validators };
   }
 
   #classify(err: unknown): AppError {

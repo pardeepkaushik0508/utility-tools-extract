@@ -73,7 +73,7 @@ export function createRecord(
       fetchedAt: '',
       publishedAt: null,
     },
-    extraction: { level: 'LISTING', missingFields: [] },
+    extraction: { level: 'LISTING', pdf: 'NONE', missingFields: [] },
     verification: {
       status: 'DISCOVERED',
       evidenceAuthority: source.type === 'official' ? 'OFFICIAL' : 'SECONDARY',
@@ -103,13 +103,15 @@ export function addWarning(
 }
 
 export function addConflict(record: Notification, field: string, raws: string[]): void {
-  const { conflicts } = record.verification;
+  const { conflicts, evidence } = record.verification;
   let conflict = conflicts.find((c) => c.field === field);
   if (!conflict) conflicts.push((conflict = { field, values: [] }));
   for (const raw of raws) {
-    if (!conflict.values.some((v) => v.raw === clean(raw))) {
-      conflict.values.push({ raw: clean(raw), url: record.source.url });
-    }
+    const text = clean(raw);
+    if (conflict.values.some((v) => v.raw === text)) continue;
+    // A value read earlier may come from another page than the one being read now.
+    const url = evidence.find((e) => e.raw === text)?.url ?? record.source.url;
+    conflict.values.push({ raw: text, url });
   }
 }
 
@@ -227,6 +229,7 @@ const CATEGORY_WORDS: [Category, RegExp][] = [
   ['counselling', /\bcounsell?ing\b/i],
   ['document_verification', /\bdocuments? verification\b/i],
   ['scholarships', /\bscholarships?\b/i],
+  ['government_schemes', /\b(?:yojana|government scheme)\b/i],
 ];
 
 /** Null unless the title names exactly one kind of notification. */

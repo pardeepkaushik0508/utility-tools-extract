@@ -148,18 +148,21 @@ describe('identity and change detection', () => {
 });
 
 describe('health and limits', () => {
-  it('opens the circuit after three failures and closes it later', () => {
-    vi.useFakeTimers();
+  it('opens the circuit after three failures and closes it later', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const health = new HealthService(setup().store);
     for (let i = 0; i < 3; i++) {
-      expect(() => health.assertCanFetch(upsc)).not.toThrow();
-      health.failure('upsc', new AppError('SOURCE_UNAVAILABLE', 502, 'x'));
+      await expect(health.assertCanFetch(upsc)).resolves.toBeUndefined();
+      await health.failure('upsc', new AppError('SOURCE_UNAVAILABLE', 502, 'x'));
     }
-    expect(() => health.assertCanFetch(upsc)).toThrow(/paused/);
+    await expect(health.assertCanFetch(upsc)).rejects.toThrow(/paused/);
     vi.advanceTimersByTime(5 * 60_000 + 1);
-    expect(() => health.assertCanFetch(upsc)).not.toThrow();
-    health.success('upsc');
-    expect(health.report(upsc, true)).toMatchObject({ status: 'ACTIVE', consecutiveFailures: 0 });
+    await expect(health.assertCanFetch(upsc)).resolves.toBeUndefined();
+    await health.success('upsc');
+    expect(await health.report(upsc, true)).toMatchObject({
+      status: 'ACTIVE',
+      consecutiveFailures: 0,
+    });
   });
 
   it('parses both Retry-After forms with a one minute floor', () => {

@@ -1,16 +1,23 @@
 # yaml-language-server: $schema=https://render.com/schema/render.yaml.json
+# Two paid resources. Free ones do not fit: the web service sleeps and the database is deleted
+# after 30 days. See docs/RENDER_DEPLOYMENT.md. The region cannot be changed later.
+databases:
+  - name: utilitytools-data-extract-db
+    plan: 0.1c-256mb
+    diskSizeGB: 1
+    region: singapore
+    postgresMajorVersion: '18'
+    ipAllowList: [] # Only services in the same region and workspace can connect.
+
 services:
   - type: web
     name: utilitytools-data-extract
     runtime: node
-    # Paid. The free plan has no disk and sleeps: the request budget and queue would be lost.
-    plan: starter
-    disk:
-      name: state
-      mountPath: /var/data
-      sizeGB: 1
+    plan: 0.5c-512mb
+    region: singapore
     branch: main
     buildCommand: npm ci --include=dev && npm run build && npm prune --omit=dev
+    preDeployCommand: node dist/migrate.js
     startCommand: node dist/server.js
     healthCheckPath: /health
     autoDeployTrigger: checksPass
@@ -19,10 +26,10 @@ services:
         value: production
       - key: TRUST_PROXY_HOPS
         value: 1
-      - key: STATE_FILE
-        value: /var/data/state.db
-      - key: ANTHROPIC_API_KEY
-        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: utilitytools-data-extract-db
+          property: connectionString
       - key: LOG_LEVEL
         value: info
       - key: ENABLE_OFFICIAL_SOURCES
@@ -31,4 +38,13 @@ services:
         value: 'false'
       # Prompted for in the dashboard; never stored in this file.
       - key: API_KEY
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      # All three or none.
+      - key: DELIVERY_URL
+        sync: false
+      - key: DELIVERY_API_KEY
+        sync: false
+      - key: DELIVERY_SIGNING_SECRET
         sync: false

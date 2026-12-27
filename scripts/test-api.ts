@@ -38,11 +38,26 @@ const post = (body: unknown): RequestInit => ({
 });
 
 await check('health is public', '/health', 200);
+await check('database is reachable', '/ready', 200);
 await check('missing credential refused', '/api/v1/status', 401);
 await check('wrong credential refused', '/api/v1/status', 401, {
   headers: { authorization: `Bearer ${'x'.repeat(43)}` },
 });
-for (const path of ['status', 'sources', 'categories', 'notifications', 'statistics']) {
+for (const path of [
+  'status',
+  'sources',
+  'categories',
+  'notifications',
+  'statistics',
+  'budget',
+  'coverage',
+  'queue',
+  'sync/status',
+  'verification/pending',
+  'deliveries',
+  'errors',
+  'history',
+]) {
   await check(path, `/api/v1/${path}`, 200, { headers: auth });
 }
 await check(

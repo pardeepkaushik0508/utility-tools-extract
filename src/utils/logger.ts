@@ -3,6 +3,15 @@ import type { Env } from '../config/env.ts';
 
 export type { Logger };
 
+const SECRETS = [
+  'API_KEY',
+  'API_KEY_PREVIOUS',
+  'ANTHROPIC_API_KEY',
+  'DELIVERY_API_KEY',
+  'DELIVERY_SIGNING_SECRET',
+  'DATABASE_URL',
+] as const;
+
 /** Removes bearer tokens and the configured keys from free text such as error stacks. */
 export function redactText(text: string, secrets: readonly string[]): string {
   let out = text.replace(/Bearer\s+[^\s"',]+/gi, 'Bearer [REDACTED]');
@@ -11,12 +20,12 @@ export function redactText(text: string, secrets: readonly string[]): string {
 }
 
 export function createLogger(
-  env: Pick<Env, 'LOG_LEVEL' | 'API_KEY' | 'API_KEY_PREVIOUS' | 'ANTHROPIC_API_KEY'>,
+  env: Pick<Env, 'LOG_LEVEL' | (typeof SECRETS)[number]>,
   destination?: DestinationStream,
 ): Logger {
-  const secrets = [env.API_KEY, env.API_KEY_PREVIOUS, env.ANTHROPIC_API_KEY].filter(
-    (s): s is string => !!s,
-  );
+  const secrets = SECRETS.map((name) => env[name]).filter((s): s is string => !!s);
+  const password = URL.canParse(env.DATABASE_URL) && new URL(env.DATABASE_URL).password;
+  if (password) secrets.push(password, decodeURIComponent(password));
   return pino(
     {
       level: env.LOG_LEVEL,
@@ -28,12 +37,10 @@ export function createLogger(
           'cookie',
           'headers',
           'env',
-          'API_KEY',
           '*.authorization',
           '*.cookie',
-          '*.API_KEY',
-          'ANTHROPIC_API_KEY',
-          '*.ANTHROPIC_API_KEY',
+          ...SECRETS,
+          ...SECRETS.map((name) => `*.${name}`),
         ],
         censor: '[REDACTED]',
       },

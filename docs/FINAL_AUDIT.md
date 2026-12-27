@@ -1,4 +1,6 @@
-# Final audit
+# Final audit of phase 1
+
+**Superseded by [PHASE_2_AUDIT.md](PHASE_2_AUDIT.md).** Kept as a record; statements about SQLite, PDFs, Docker and missing request signing are no longer true.
 
 27 December 2026. Evidence is in [TEST_REPORT.md](TEST_REPORT.md).
 

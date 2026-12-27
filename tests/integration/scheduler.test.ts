@@ -1,13 +1,11 @@
 import { execFile } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type Anthropic from '@anthropic-ai/sdk';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SOURCES } from '../../src/config/sources.ts';
 import { DAY_MS, type NewJob } from '../../src/services/store.service.ts';
-import { body, fixture, HTML, setup, UPSC } from '../helpers.ts';
+import { body, fixture, HTML, newDatabase, setup, UPSC } from '../helpers.ts';
 
 const upsc = SOURCES.find((s) => s.id === 'upsc')!;
 const EXAMS = '/active-examinations/';
@@ -18,27 +16,25 @@ const RSS = { headers: { 'content-type': 'application/rss+xml' } };
 const extract = { sourceId: 'upsc', category: 'exam_notifications' };
 const HOUR = 3_600_000;
 
-const cleanups: (() => void)[] = [];
-afterEach(() => {
+const cleanups: (() => Promise<void>)[] = [];
+afterEach(async () => {
   vi.useRealTimers();
-  for (const c of cleanups.splice(0).reverse()) c();
+  for (const c of cleanups.splice(0).reverse()) await c();
 });
-/** A state file and a way to start any number of services on it. */
+/** A database and a way to start any number of services on it. */
 function shared() {
-  const dir = mkdtempSync(join(tmpdir(), 'extract-'));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-  const STATE_FILE = join(dir, 'state.db');
+  const DATABASE_URL = newDatabase();
   const start = (env: Record<string, string> = {}, ai?: Anthropic) => {
-    const t = setup({ STATE_FILE, ...env }, ai);
+    const t = setup({ DATABASE_URL, ...env }, ai);
     let open = true;
-    const stop = () => {
-      if (open) t.store.close();
+    const stop = async () => {
+      if (open) await t.store.close();
       open = false;
     };
     cleanups.push(stop);
     return { ...t, stop };
   };
-  return { STATE_FILE, start };
+  return { DATABASE_URL, start };
 }
 const at = (ms: number) => vi.useFakeTimers({ toFake: ['Date'], now: ms });
 const stats = async (t: ReturnType<typeof setup>) => body(await t.get('/api/v1/statistics')).data;
@@ -59,7 +55,7 @@ describe('request budget', () => {
       code: 'REQUEST_BUDGET_EXHAUSTED',
     });
     expect(received).toBe(40);
-    expect(t.store.budget()).toMatchObject({ consumed: 40, remaining: 0 });
+    expect(await t.store.budget()).toMatchObject({ consumed: 40, remaining: 0 });
   });
 
   it('keeps the last two requests for urgent work', async () => {
@@ -91,62 +87,63 @@ describe('request budget', () => {
     });
   });
 
-  it('survives a restart, ignores midnight and frees each request after 24 hours', () => {
+  it('survives a restart, ignores midnight and frees each request after 24 hours', async () => {
     const { start } = shared();
     const evening = Date.parse('2026-12-27T18:00:00+05:30');
     at(evening);
     const first = start();
     for (let i = 0; i < 40; i++) {
       at(evening + i * 60_000);
-      const r = first.store.reserve('upsc', '/', 'INITIAL', urgent, 0);
+      const r = await first.store.reserve('upsc', '/', 'INITIAL', urgent, 0);
       if (r.state !== 'GRANTED') throw new Error(r.state);
-      first.store.finish(r.id, 'HTTP 200');
+      await first.store.finish(r.id, 'HTTP 200');
     }
-    first.stop();
+    await first.stop();
 
     const second = start();
     const reserve = () => second.store.reserve('upsc', '/', 'INITIAL', urgent, 0);
     at(Date.parse('2026-12-28T00:30:00+05:30'));
-    expect(reserve()).toEqual({ state: 'EXHAUSTED', until: evening + DAY_MS });
+    expect(await reserve()).toEqual({ state: 'EXHAUSTED', until: evening + DAY_MS });
     at(evening + DAY_MS - 1);
-    expect(reserve().state).toBe('EXHAUSTED');
+    expect((await reserve()).state).toBe('EXHAUSTED');
     at(evening + DAY_MS);
-    expect(reserve().state).toBe('GRANTED');
+    expect((await reserve()).state).toBe('GRANTED');
     // Only one slot had aged out.
-    expect(second.store.budget().consumed).toBe(40);
+    expect((await second.store.budget()).consumed).toBe(40);
   });
 
   it('is not exceeded by several processes at once', async () => {
-    const { STATE_FILE, start } = shared();
+    const { DATABASE_URL, start } = shared();
     const { store } = start();
+    await store.ping(); // Migrated before the workers start.
     const script = join(import.meta.dirname, '../fixtures/budget-worker.ts');
     const run = promisify(execFile);
     const workers = await Promise.all(
-      [1, 2, 3, 4].map(() => run(process.execPath, [script, STATE_FILE])),
+      [1, 2, 3, 4].map(() => run(process.execPath, [script, DATABASE_URL])),
     );
     const granted = workers.map((w) => Number(w.stdout));
     expect(granted.reduce((a, b) => a + b)).toBe(40);
-    expect(store.budget().consumed).toBe(40);
+    expect((await store.budget()).consumed).toBe(40);
   }, 30_000);
 
-  it('allows one request at a time and frees the slot of a crashed worker', () => {
+  it('allows one request at a time and frees the slot of a crashed worker', async () => {
     const { start } = shared();
     const [a, b] = [start(), start()];
     const now = Date.now();
     at(now);
-    expect(a.store.reserve('upsc', '/', 'INITIAL', urgent, 0).state).toBe('GRANTED');
-    expect(b.store.reserve('upsc', '/', 'INITIAL', urgent, 0).state).toBe('WAIT');
+    expect((await a.store.reserve('upsc', '/', 'INITIAL', urgent, 0)).state).toBe('GRANTED');
+    expect((await b.store.reserve('upsc', '/', 'INITIAL', urgent, 0)).state).toBe('WAIT');
     at(now + 21_000);
-    expect(b.store.reserve('upsc', '/', 'INITIAL', urgent, 0).state).toBe('GRANTED');
+    expect((await b.store.reserve('upsc', '/', 'INITIAL', urgent, 0)).state).toBe('GRANTED');
   });
 
-  it('keeps the spacing a source needs, across workers', () => {
+  it('keeps the spacing a source needs, across workers', async () => {
     const { start } = shared();
     const [a, b] = [start(), start()];
     at(1_800_000_000_000);
-    const r = a.store.reserve('upsc', '/', 'INITIAL', urgent, 2000);
-    a.store.finish((r as { id: number }).id, 'HTTP 200');
-    expect(b.store.reserve('upsc', '/', 'INITIAL', urgent, 2000)).toEqual({
+    const r = await a.store.reserve('upsc', '/', 'INITIAL', urgent, 2000);
+    await a.store.finish((r as { id: number }).id, 'HTTP 200');
+    expect(await b.store.reserve('upsc', '/', 'INITIAL', urgent, 2000)).toEqual({
       state: 'WAIT',
       ms: 2000,
     });
@@ -163,9 +160,9 @@ describe('request budget', () => {
     expect(() => setup({ [name]: value })).toThrow(name);
   });
 
-  it('needs a real state file in production', () => {
-    expect(() => setup({ NODE_ENV: 'production', STATE_FILE: '' })).toThrow('STATE_FILE');
-    expect(() => setup({ NODE_ENV: 'production' })).toThrow('STATE_FILE');
+  it('refuses to start without a database address', () => {
+    expect(() => setup({ DATABASE_URL: '' })).toThrow('DATABASE_URL');
+    expect(() => setup({ DATABASE_URL: 'data/state.db' })).toThrow('DATABASE_URL');
   });
 });
 
@@ -175,7 +172,7 @@ describe('saved content', () => {
     const first = start();
     first.mock(EXAMS, 200, fixture('upsc-exams.html'));
     const before = body(await first.post('/api/v1/extract', extract));
-    first.stop();
+    await first.stop();
 
     const second = start(); // Nothing is mocked: any request would fail.
     const after = body(await second.post('/api/v1/extract', extract));
@@ -194,8 +191,8 @@ describe('saved content', () => {
     await expect(b.http.fetchPage(upsc, UPSC + EXAMS, undefined, intent)).rejects.toMatchObject({
       code: 'ALREADY_SAVED',
     });
-    expect(b.store.budget().consumed).toBe(1);
-    expect(b.store.counter('duplicateRequestsPrevented')).toBe(1);
+    expect((await b.store.budget()).consumed).toBe(1);
+    expect(await b.store.counter('duplicateRequestsPrevented')).toBe(1);
   });
 
   it('stores every item of a response, not only the page the caller asked for', async () => {
@@ -230,7 +227,7 @@ describe('source protection', () => {
     const first = start();
     first.mock(EXAMS, 403);
     await first.post('/api/v1/extract', extract);
-    first.stop();
+    await first.stop();
 
     const second = start();
     await second.post('/api/v1/signals', { type: 'WEBHOOK', sourceId: 'upsc' });
@@ -252,7 +249,7 @@ describe('source protection', () => {
       categories: ['exam_notifications'],
     });
     await first.drain();
-    first.stop();
+    await first.stop();
 
     const second = start();
     at(now + 47 * HOUR);
@@ -269,7 +266,7 @@ describe('source protection', () => {
   it('contacts no source, UPSC included, until its permission is confirmed', async () => {
     const t = setup({ PERMISSION_CONFIRMED_SOURCES: '' });
     expect(body(await t.post('/api/v1/sync')).error.code).toBe('NO_ACTIVE_SOURCES');
-    expect(t.store.budget().consumed).toBe(0);
+    expect((await t.store.budget()).consumed).toBe(0);
   });
 
   it('refuses signals for sources that are not approved', async () => {
@@ -292,29 +289,35 @@ describe('queue', () => {
     ...extra,
   });
 
-  it('runs the most urgent work first, but never starves the rest', () => {
+  it('runs the most urgent work first, but never starves the rest', async () => {
     const { store } = setup();
     const now = Date.now();
     at(now);
-    for (const n of [9, 5, 1, 2]) store.enqueue(job(n));
-    const order = [1, 2, 3].map(() => store.claim(1, false)!.recordId);
+    for (const n of [9, 5, 1, 2]) await store.enqueue(job(n));
+    const order = [
+      (await store.claim(1, false))!,
+      (await store.claim(1, false))!,
+      (await store.claim(1, false))!,
+    ].map((j) => j.recordId);
     expect(order).toEqual(['r1', 'r2', 'r5']); // Claimed work is hidden from other workers...
     at(now + 2);
-    expect(store.claim(1, false)!.recordId).toBe('r1'); // ...and returns if it was never finished.
-    store.complete('DETAIL|r1');
-    expect(store.claim(DAY_MS, false)!.recordId).toBe('r2');
+    expect((await store.claim(1, false))!.recordId).toBe('r1'); // ...and returns if it was never finished.
+    await store.complete('DETAIL|r1');
+    expect((await store.claim(DAY_MS, false))!.recordId).toBe('r2');
     // Two days on, a steady flow of urgent work no longer holds back the oldest job.
     at(now + 49 * HOUR);
-    for (const n of [2, 5]) store.complete(`DETAIL|r${n}`);
-    store.enqueue(job(1, { recordId: 'fresh' }));
-    expect(store.claim(1, false)!.recordId).toBe('r9');
+    for (const n of [2, 5]) await store.complete(`DETAIL|r${n}`);
+    await store.enqueue(job(1, { recordId: 'fresh' }));
+    expect((await store.claim(1, false))!.recordId).toBe('r9');
   });
 
-  it('queues the same work once and keeps the higher urgency', () => {
+  it('queues the same work once and keeps the higher urgency', async () => {
     const { store } = setup();
-    expect(store.enqueue(job(8))).toBe(true);
-    expect(store.enqueue(job(8, { priority: 1, reason: 'DEADLINE_VERIFICATION' }))).toBe(false);
-    expect(store.jobs()).toMatchObject([{ priority: 1, reason: 'DEADLINE_VERIFICATION' }]);
+    expect(await store.enqueue(job(8))).toBe(true);
+    expect(await store.enqueue(job(8, { priority: 1, reason: 'DEADLINE_VERIFICATION' }))).toBe(
+      false,
+    );
+    expect(await store.jobs()).toMatchObject([{ priority: 1, reason: 'DEADLINE_VERIFICATION' }]);
   });
 
   it('fetches missing details after a restart, by itself, and only once', async () => {
@@ -324,7 +327,7 @@ describe('queue', () => {
     await first.post('/api/v1/extract', extract);
     const pending = (await stats(first)).synchronization.missingDetailPages;
     expect(pending).toBeGreaterThan(0);
-    first.stop();
+    await first.stop();
 
     const second = start();
     for (const p of [DETAIL_ONE, DETAIL_TWO, DETAIL_THREE])
@@ -345,7 +348,7 @@ describe('queue', () => {
       }),
     );
     expect(again.meta.cached).toBe(true);
-    expect(second.store.budget().consumed).toBe(1 + pending);
+    expect((await second.store.budget()).consumed).toBe(1 + pending);
   });
 
   it('retries a failing page with growing pauses and keeps the job', async () => {
@@ -359,11 +362,11 @@ describe('queue', () => {
       categories: ['exam_notifications'],
     });
     await t.drain();
-    expect(t.store.jobs()[0]).toMatchObject({ attempts: 1, notBefore: now + 15 * 60_000 });
+    expect((await t.store.jobs())[0]).toMatchObject({ attempts: 1, notBefore: now + 15 * 60_000 });
     at(now + 16 * 60_000);
     await t.drain();
-    expect(t.store.jobs()[0]).toMatchObject({ attempts: 2, notBefore: now + 76 * 60_000 });
-    expect(t.service.nextWorkAt()).toBe(now + 76 * 60_000);
+    expect((await t.store.jobs())[0]).toMatchObject({ attempts: 2, notBefore: now + 76 * 60_000 });
+    expect(await t.service.nextWorkAt()).toBe(now + 76 * 60_000);
   });
 
   it('turns repeated signals into one request', async () => {
@@ -385,8 +388,8 @@ describe('queue', () => {
     await t.drain();
     await signal();
     expect(await t.drain()).toBe(0); // Spaced: eligible 15 minutes after the last fetch.
-    expect(t.store.budget().consumed).toBe(1);
-    expect(t.store.recentRequests()[0]!.reason).toBe('WEBHOOK');
+    expect((await t.store.budget()).consumed).toBe(1);
+    expect((await t.store.recentRequests())[0]!.reason).toBe('WEBHOOK');
   });
 
   it('checks a close deadline again once a day, and not a distant one', async () => {
@@ -394,11 +397,11 @@ describe('queue', () => {
     const page = fixture('upsc-exams.html');
     t.mock(EXAMS, 200, page);
     const { data } = body(await t.post('/api/v1/extract', extract));
-    for (const j of t.store.jobs()) t.store.complete(j.key);
-    const { record } = t.store.record(data[0].id)!;
+    for (const j of await t.store.jobs()) await t.store.complete(j.key);
+    const { record } = (await t.store.record(data[0].id))!;
     const now = Date.now();
     const inDays = (n: number) => new Date(now + n * DAY_MS).toISOString().slice(0, 10);
-    const withDeadline = (date: string) => {
+    const withDeadline = async (date: string) => {
       record.importantDates.applicationEnd = {
         date,
         endDate: null,
@@ -406,15 +409,17 @@ describe('queue', () => {
         raw: date,
         tentative: false,
       };
-      t.store.saveRecord(record, now);
+      await t.store.saveRecord(record, now);
     };
-    withDeadline(inDays(30));
+    await withDeadline(inDays(30));
     at(now + 25 * HOUR);
     expect(await t.drain()).toBe(0);
-    withDeadline(inDays(3));
+    await withDeadline(inDays(3));
     t.mock(EXAMS, 200, page);
     expect(await t.drain()).toBeGreaterThanOrEqual(1);
-    const deadline = t.store.recentRequests().filter((r) => r.reason === 'DEADLINE_VERIFICATION');
+    const deadline = (await t.store.recentRequests()).filter(
+      (r) => r.reason === 'DEADLINE_VERIFICATION',
+    );
     expect(deadline).toHaveLength(1);
   });
 
@@ -435,7 +440,7 @@ describe('queue', () => {
       await t.drain();
     }
     // Four listings, four times a day, plus each detail page once.
-    expect(t.store.budget().consumed).toBeLessThanOrEqual(19);
+    expect((await t.store.budget()).consumed).toBeLessThanOrEqual(19);
   });
 });
 
@@ -478,9 +483,9 @@ describe('AI extraction', () => {
     t.mock(DETAIL_ONE, 200, PAGE);
     const res = await t.post('/api/v1/extract', { ...extract, limit: 1, includeDetails: true });
     const { id } = body(res).data[0];
-    for (const j of t.store.jobs()) if (j.kind !== 'AI') t.store.complete(j.key);
+    for (const j of await t.store.jobs()) if (j.kind !== 'AI') await t.store.complete(j.key);
     await t.drain();
-    return t.store.record(id)!.record;
+    return (await t.store.record(id))!.record;
   };
 
   it('keeps only facts quoted from the page, marks them for review and invents nothing', async () => {
@@ -500,7 +505,7 @@ describe('AI extraction', () => {
     expect(sent.tools).toBeUndefined();
     expect(sent.system).toContain('untrusted data');
     expect(sent.system).not.toContain('evil.example');
-    expect(t.store.budget().consumed).toBe(2);
+    expect((await t.store.budget()).consumed).toBe(2);
   });
 
   it('reuses an answer for the same text, across restarts', async () => {
@@ -508,9 +513,9 @@ describe('AI extraction', () => {
     const ai = fake(answer(FACTS));
     const first = start({}, ai.client);
     const before = await run(first);
-    first.stop();
+    await first.stop();
     const second = start({}, ai.client);
-    second.store.enqueue({
+    await second.store.enqueue({
       kind: 'AI',
       sourceId: 'upsc',
       category: 'exam_notifications',
@@ -520,8 +525,8 @@ describe('AI extraction', () => {
     });
     await second.drain();
     expect(ai.parse).toHaveBeenCalledTimes(1);
-    expect(second.store.counter('aiResultsReused')).toBe(1);
-    expect(second.store.record(before.id)!.record.salary).toBe('Rs 44,900 per month');
+    expect(await second.store.counter('aiResultsReused')).toBe(1);
+    expect((await second.store.record(before.id))!.record.salary).toBe('Rs 44,900 per month');
   });
 
   it('gives up on a page after three unusable answers', async () => {
@@ -534,7 +539,7 @@ describe('AI extraction', () => {
       await t.drain();
     }
     expect(ai.parse).toHaveBeenCalledTimes(3);
-    expect(t.store.jobs().filter((j) => j.kind === 'AI')).toHaveLength(0);
+    expect((await t.store.jobs()).filter((j) => j.kind === 'AI')).toHaveLength(0);
     expect(record.salary).toBeNull();
   });
 

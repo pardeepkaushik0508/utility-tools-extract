@@ -38,6 +38,8 @@ const OWN_ERRORS = [
   'SHUTTING_DOWN',
   'SOURCE_CIRCUIT_OPEN',
   'REQUEST_BUDGET_EXHAUSTED',
+  'STORAGE_UNAVAILABLE',
+  'ALREADY_SAVED',
   'INTERNAL_ERROR',
 ];
 
@@ -49,9 +51,9 @@ export class HealthService {
     this.#store = store;
   }
 
-  #state(id: string): State {
+  async #state(id: string): Promise<State> {
     return (
-      (this.#store.get(`health:${id}`) as State | undefined) ?? {
+      ((await this.#store.sourceHealth(id)) as State | null | undefined) ?? {
         status: 'ACTIVE',
         failures: 0,
         blockedUntil: 0,
@@ -63,8 +65,8 @@ export class HealthService {
   }
 
   /** `probe` is the operator's explicit test; it may retry a refusal but never a rate limit. */
-  assertCanFetch(source: SourceConfig, probe = false): void {
-    const s = this.#state(source.id);
+  async assertCanFetch(source: SourceConfig, probe = false): Promise<void> {
+    const s = await this.#state(source.id);
     if (s.status === 'ACCESS_DENIED' && !probe) {
       throw new SourceError(
         'SOURCE_ACCESS_DENIED',
@@ -90,9 +92,9 @@ export class HealthService {
     }
   }
 
-  success(id: string): void {
-    this.#store.set(`health:${id}`, {
-      ...this.#state(id),
+  async success(id: string): Promise<void> {
+    await this.#store.saveSourceHealth(id, {
+      ...(await this.#state(id)),
       status: 'ACTIVE',
       failures: 0,
       blockedUntil: 0,
@@ -101,9 +103,9 @@ export class HealthService {
     });
   }
 
-  failure(id: string, err: AppError): void {
+  async failure(id: string, err: AppError): Promise<void> {
     if (OWN_ERRORS.includes(err.code)) return;
-    const s = this.#state(id);
+    const s = await this.#state(id);
     s.failures++;
     s.status = STATUS_BY_CODE[err.code] ?? 'UNAVAILABLE';
     s.lastFailureAt = new Date().toISOString();
@@ -111,11 +113,11 @@ export class HealthService {
     if (s.status === 'RATE_LIMITED')
       s.blockedUntil = Date.now() + (err.retryAfterSeconds ?? 60) * 1000;
     else if (s.failures >= CIRCUIT_THRESHOLD) s.blockedUntil = Date.now() + CIRCUIT_OPEN_MS;
-    this.#store.set(`health:${id}`, s);
+    await this.#store.saveSourceHealth(id, s);
   }
 
-  report(source: SourceConfig, enabled: boolean) {
-    const s = this.#state(source.id);
+  async report(source: SourceConfig, enabled: boolean) {
+    const s = await this.#state(source.id);
     const status: SourceStatus = enabled
       ? s.status
       : source.permission === 'DENIED'

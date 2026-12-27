@@ -11,6 +11,7 @@ const ESSENTIAL: Partial<Record<Category, (r: Notification) => boolean>> = {
   recruitment: application,
   admissions: application,
   scholarships: application,
+  government_schemes: application,
   exam_notifications: application,
   results: (r) => !!r.importantLinks.result,
   admit_cards: (r) => !!r.importantLinks.admitCard,
@@ -28,27 +29,40 @@ export const isComplete = (r: Notification): boolean =>
     (({ importantLinks: l }: Notification) => !!(l.notificationPdf ?? l.officialWebsite))
   )(r);
 
-export function coverage(records: Notification[]) {
+export interface CoverageRow {
+  category: Category;
+  status: string;
+  level: string;
+  complete: boolean;
+  n: number;
+  ai: number;
+}
+
+export function coverage(rows: CoverageRow[]) {
   const byCategory = Object.fromEntries(
     CATEGORIES.map((c) => [c, { records: 0, complete: 0, withDetails: 0 }]),
   ) as Record<Category, { records: number; complete: number; withDetails: number }>;
   const byStatus: Record<string, number> = {};
+  let total = 0;
   let complete = 0;
-  for (const r of records) {
-    const entry = byCategory[r.category];
-    entry.records++;
-    if (r.extraction.level === 'DETAIL') entry.withDetails++;
-    if (isComplete(r)) {
-      entry.complete++;
-      complete++;
+  for (const { category, status, level, complete: isWhole, n } of rows) {
+    const entry = byCategory[category];
+    total += n;
+    entry.records += n;
+    if (level === 'DETAIL') entry.withDetails += n;
+    if (isWhole) {
+      entry.complete += n;
+      complete += n;
     }
-    byStatus[r.verification.status] = (byStatus[r.verification.status] ?? 0) + 1;
+    byStatus[status] = (byStatus[status] ?? 0) + n;
   }
-  return {
-    total: records.length,
-    complete,
-    pending: records.length - complete,
-    byStatus,
-    byCategory,
-  };
+  return { total, complete, pending: total - complete, byStatus, byCategory };
 }
+
+const lastDay = (d: { date: string | null; endDate: string | null } | null) =>
+  d ? (d.endDate ?? d.date) : null;
+export const deadlines = (r: Notification): string[] =>
+  [r.importantDates.applicationEnd, r.importantDates.feeDeadline]
+    .map(lastDay)
+    .filter((d) => d !== null);
+export const lastDeadline = (r: Notification): string | null => deadlines(r).sort().at(-1) ?? null;

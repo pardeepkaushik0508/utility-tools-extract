@@ -1,21 +1,30 @@
 import type { Logger } from '../utils/logger.ts';
-import type { ExtractionService } from './extraction.service.ts';
 
 const MAX_TIMER_MS = 24 * 60 * 60 * 1000;
+/** Pause after the scheduler itself failed, for example because the database is away. */
+const RECOVERY_MS = 30_000;
+
+export interface Worker {
+  /** Set by the scheduler; called whenever there is new work. */
+  onWork: (() => void) | undefined;
+  /** False when nothing may run now. */
+  runNextJob(): Promise<boolean>;
+  nextWorkAt(): Promise<number | null>;
+}
 
 /**
  * Runs queued work when there is a reason to: new work arrived, a postponed job became eligible, a
  * request slot freed up, or a deadline is due for checking. There is no polling interval.
  */
 export class Scheduler {
-  readonly #service: ExtractionService;
+  readonly #service: Worker;
   readonly #log: Logger;
   #running: Promise<void> | null = null;
   #woken = false;
   #stopped = true;
   #timer: NodeJS.Timeout | undefined;
 
-  constructor(service: ExtractionService, log: Logger) {
+  constructor(service: Worker, log: Logger) {
     this.#service = service;
     this.#log = log;
   }
@@ -37,10 +46,15 @@ export class Scheduler {
   wake(): Promise<void> {
     this.#woken = true;
     this.#running ??= this.#drain()
-      .catch((err: unknown) => this.#log.error({ err }, 'scheduler failed'))
-      .finally(() => {
+      .then(() => this.#service.nextWorkAt())
+      .catch((err: unknown) => {
+        this.#log.error({ err }, 'scheduler failed');
+        this.#woken = false;
+        return Date.now() + RECOVERY_MS;
+      })
+      .then((at) => {
         this.#running = null;
-        this.#arm();
+        this.#arm(at);
       });
     return this.#running;
   }
@@ -52,11 +66,10 @@ export class Scheduler {
     }
   }
 
-  #arm(): void {
+  #arm(at: number | null): void {
     clearTimeout(this.#timer);
     if (this.#stopped) return;
     if (this.#woken) return void this.wake();
-    const at = this.#service.nextWorkAt();
     if (at === null) return;
     // At least a second apart, so a clock or eligibility mismatch cannot become a busy loop.
     const delay = Math.min(Math.max(at - Date.now(), 1000), MAX_TIMER_MS);

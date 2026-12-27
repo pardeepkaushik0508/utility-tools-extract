@@ -27,6 +27,10 @@ export const requestSchemas = (maxRecords: number) => {
       limit: limit.default(Math.min(10, maxRecords)),
       cursor: recordId.optional(),
     }),
+    recent: z.strictObject({
+      limit: z.coerce.number().pipe(z.number().int().min(1).max(200)).default(50),
+    }),
+    process: z.strictObject({ maxJobs: z.number().int().min(1).max(40).default(10) }),
     signal: z.strictObject({
       type: z.enum(['SOURCE_UPDATE', 'WEBHOOK', 'ADMIN_SYNC']),
       sourceId,

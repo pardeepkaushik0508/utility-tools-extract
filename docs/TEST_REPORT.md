@@ -1,5 +1,7 @@
 # Test report
 
+The counts below are from before homepage-first discovery; for the current ones see [HOMEPAGE_FIRST_REPORT.md](HOMEPAGE_FIRST_REPORT.md).
+
 Run on 27 December 2026: Windows 11, Node.js 24.20.0, PostgreSQL 17 and 18, Docker.
 
 ## This service

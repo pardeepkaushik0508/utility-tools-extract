@@ -109,11 +109,14 @@ For authorised webhooks, a source's own update signal, and administrators. Uses 
 | `synchronization` | `nextEligibleAt` (null: nothing to do), `lastSuccessfulAt`, `queuedListings`, `missingDetailPages`, `pendingDocuments`, `queuedDeadlineChecks` |
 | `notifications` | `total`, `complete`, `pending`, `byStatus`, `byCategory` (`records`, `complete`, `withDetails`) |
 | `cachedPages`, `storedRecords`, `duplicateRequestsPrevented` | Totals |
+| `detailsHeldByUtilityTools` | Queued downloads dropped because UtilityTools has the details. Counted again if the entry is queued again on a later day |
+| `externalRequests` | Last 24 hours by page type (homepage, category, detail, document), redirects and retries |
+| `discovery` | Listing entries since the database was created, by `NEW_RECORD`, `UNCHANGED_RECORD`, `POSSIBLY_UPDATED`, `CACHED_DETAIL_AVAILABLE`, `CROSS_SOURCE_DUPLICATE`, `NEW_RECRUITMENT_STAGE`. An entry is counted each time its listing is read |
 | `ai` | `state` (`READY`, `OFF`, `NO_API_KEY`), `calls`, `resultsReused`, `processedRecords`, `queued` |
 | `sources`, `categories`, `delivery` | Totals |
 | `performance` | Time per phase since start (network, parsing, pdf, ai, database, delivery), and operations of the last 24 hours |
 | `sourceHealth` | Health of every source |
-| `recentRequests` | Every external request of the last 24 hours: time, source, path, `kind` (`INITIAL`, `REDIRECT`, `RETRY`), `outcome`, `reason` and its `explanation` |
+| `recentRequests` | Every external request of the last 24 hours: time, source, path, `pageType`, `kind` (`INITIAL`, `REDIRECT`, `RETRY`), `outcome`, `reason` and its `explanation` |
 
 `complete` means the essentials for the category are present without conflict, for example a deadline and an official document for recruitment. The remaining counters (`cacheHits`, `upstreamFetches`…) restart with the process.
 
@@ -130,7 +133,8 @@ All are valid identifiers, but only some have a source today; `GET /categories` 
 | `gssc` | latest_jobs, recruitment, results, notifications, syllabus, corrections, merit_lists, exam_dates, document_verification, job_updates |
 | `mcc` | counselling |
 | `nsp` | scholarships |
-| `sarkariresult-com-cm`, `sarkariresult-com` | latest_jobs, results, admit_cards, answer_keys, admissions, syllabus (all with details) |
+| `sarkariresult-com-cm` | latest_jobs, results, admit_cards, answer_keys, admissions, syllabus (all with details) |
+| `sarkariresult-com` | The same, and recruitment, notifications; all from its homepage |
 
 ## Record
 

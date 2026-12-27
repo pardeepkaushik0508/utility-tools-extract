@@ -9,7 +9,11 @@ import {
   setDate,
   setFee,
 } from '../../src/extractors/record.ts';
-import { compareWithKnown, reconcile } from '../../src/services/deduplication.service.ts';
+import {
+  compareWithKnown,
+  reconcile,
+  recruitmentKey,
+} from '../../src/services/deduplication.service.ts';
 import { HealthService } from '../../src/services/health.service.ts';
 import { parseRetryAfter } from '../../src/services/http.service.ts';
 import { AppError } from '../../src/utils/errors.ts';
@@ -202,5 +206,30 @@ describe('health and limits', () => {
     lru.get('a');
     lru.set('c', 3);
     expect([lru.get('a'), lru.get('b'), lru.get('c'), lru.size]).toEqual([1, undefined, 3, 2]);
+  });
+});
+
+describe('recruitmentKey', () => {
+  const key = (title: string) => recruitmentKey({ title } as Parameters<typeof recruitmentKey>[0]);
+  it('is the same for every stage and wording of one recruitment', () => {
+    const titles = [
+      'UPSSSC Junior Assistant Online Form 2026',
+      'UPSSSC Junior Assistant Recruitment 2026: Apply Online for 1,170 Posts',
+      'UPSSSC Junior Assistant Admit Card 2026',
+      'Junior Assistant UPSSSC Answer Key 2026',
+    ];
+    expect(new Set(titles.map(key))).toEqual(new Set(['2026 assistant junior upsssc']));
+  });
+  it.each([
+    ['SSC CGL Result 2026', 'SSC CGL Result 2025'],
+    ['SSC CGL Pre Result 2026', 'SSC CGL Mains Result 2026'],
+    ['SSC CGL Result 2026', 'SSC CHSL Result 2026'],
+    ['IBPS Clerk Phase I Result 2026', 'IBPS Clerk Phase II Result 2026'],
+  ])('tells %s from %s', (a, b) => {
+    expect(key(a)).not.toBe(key(b));
+  });
+  it('is null when a title says too little', () => {
+    for (const title of ['Admit Card 2026', 'Bihar Result 2026', 'SSC CGL Result'])
+      expect(key(title)).toBeNull();
   });
 });

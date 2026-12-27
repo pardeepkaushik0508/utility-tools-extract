@@ -1,10 +1,75 @@
 import { addConflict } from '../extractors/record.ts';
 import type { Notification } from '../validators/notification.schema.ts';
+import { isComplete } from './coverage.ts';
 
 export type ChangeType = 'NEW' | 'UPDATED' | 'UNCHANGED' | 'DUPLICATE' | 'NEEDS_REVIEW';
+/** What a listing entry is, next to everything already stored. */
+export type ListingKind =
+  | 'NEW_RECORD'
+  | 'UNCHANGED_RECORD'
+  | 'POSSIBLY_UPDATED'
+  | 'CACHED_DETAIL_AVAILABLE'
+  | 'CROSS_SOURCE_DUPLICATE'
+  | 'NEW_RECRUITMENT_STAGE';
 export interface Known {
   fingerprint: string;
   listingFingerprint: string;
+}
+
+/** Words that name the kind of notice or fill up the headline, not the recruitment. */
+const NOTICE_WORDS =
+  /\b(?:admit cards?|hall tickets?|answer keys?|score ?cards?|results?|syllabus|notifications?|recruitments?|vacanc(?:y|ies)|online|offline|forms?|apply|application|admissions?|exam(?:ination)?s?|city|details?|dates?|download|link|out|released|declared|available|check|various|for|of|the|and|in|with|by|to|\d[\d,]* ?posts?|posts?)\b/g;
+
+/**
+ * The words and years by which a headline names its recruitment, in a fixed order; null when that is
+ * too little to go by. Stage words such as Pre, Mains, Phase II, Final or Re-Open stay in, so notices
+ * that may differ are never taken for the same.
+ */
+export function recruitmentKey(r: Notification): string | null {
+  const words = r.title
+    .toLowerCase()
+    .replace(NOTICE_WORDS, ' ')
+    .match(/[\p{L}\p{M}\p{N}]+/gu);
+  const unique = [...new Set(words)].sort();
+  const names = unique.filter((w) => /\p{L}/u.test(w));
+  return names.length >= 2 && unique.some((w) => /^20\d\d$/.test(w)) ? unique.join(' ') : null;
+}
+
+const sameRecruitment = (a: Notification, b: Notification) =>
+  !a.advertisementNumber ||
+  !b.advertisementNumber ||
+  a.advertisementNumber === b.advertisementNumber;
+
+/**
+ * Compares one entry with its own stored version and with the `related` records: those of the same
+ * detail page, and those of the same recruitment from any source.
+ */
+export function classifyListing(
+  listing: Notification,
+  detailUrl: string | null,
+  previous: Notification | undefined,
+  related: { record: Notification; detailUrl: string | null }[],
+  hasSavedPage: boolean,
+): ListingKind {
+  if (previous)
+    return previous.listingFingerprint === listing.listingFingerprint
+      ? 'UNCHANGED_RECORD'
+      : 'POSSIBLY_UPDATED';
+  const samePage = (r: (typeof related)[number]) => !!detailUrl && r.detailUrl === detailUrl;
+  const others = related.filter((r) => samePage(r) || sameRecruitment(r.record, listing));
+  const duplicate = others.some(
+    ({ record: r }) =>
+      r.source.id !== listing.source.id &&
+      r.category === listing.category &&
+      r.extraction.level === 'DETAIL' &&
+      isComplete(r) &&
+      // An official notice is worth reading even if an aggregator had it first.
+      (r.source.type === 'official' || listing.source.type === 'secondary'),
+  );
+  if (duplicate) return 'CROSS_SOURCE_DUPLICATE';
+  if (others.some((r) => r.record.category !== listing.category || samePage(r)))
+    return 'NEW_RECRUITMENT_STAGE';
+  return hasSavedPage ? 'CACHED_DETAIL_AVAILABLE' : 'NEW_RECORD';
 }
 
 /** A listing-only record is compared with the listing the known version came from, not its detail. */

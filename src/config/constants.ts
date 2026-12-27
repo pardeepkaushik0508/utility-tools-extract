@@ -22,6 +22,9 @@ export const CATEGORIES = [
 ] as const;
 export type Category = (typeof CATEGORIES)[number];
 
+/** Raise it when a parser learns to read more; listings are then processed again even if unchanged. */
+export const PARSER_VERSION = 1;
+
 export const MAX_MARKUP_DEPTH = 200;
 export const MAX_MARKUP_NODES = 100_000;
 export const MAX_LISTING_ITEMS = 500;
@@ -33,20 +36,25 @@ export const MAX_STALE_MS = 24 * 60 * 60 * 1000;
 export const DETAIL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /** Repeated signals about one listing cause at most one request in this time. */
 export const SIGNAL_SPACING_MS = 15 * 60 * 1000;
-/** Deadlines this close are checked again once a day. */
 /** An old notice without an open deadline is stored, but not worth requests of its own. */
 export const MAX_NOTICE_AGE_DAYS = 180;
+/** Deadlines this close are checked again once a day. */
 export const DEADLINE_WINDOW_DAYS = 3;
 
-/** 1 is most urgent. Priority 1 is for close deadlines and 9 for older gaps, whatever the category. */
+/**
+ * Added to the priority of what was there before anyone looked: entries of the first look at a listing,
+ * and gaps in records known for longer. A level is a day of waiting, so news always goes first.
+ */
+export const BACKLOG_PRIORITY = 100;
+/** 1 is most urgent, and kept for close deadlines, whatever the category. */
 export const CATEGORY_PRIORITY: Readonly<Record<Category, number>> = {
   results: 2,
-  admit_cards: 3,
+  admit_cards: 2,
+  latest_jobs: 3,
+  recruitment: 3,
   corrections: 4,
-  latest_jobs: 5,
-  recruitment: 5,
-  answer_keys: 6,
-  admissions: 7,
+  answer_keys: 5,
+  admissions: 6,
   exam_notifications: 8,
   exam_dates: 8,
   notifications: 8,

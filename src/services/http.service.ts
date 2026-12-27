@@ -174,7 +174,8 @@ export class HttpService {
           this.#send(source, url, known, hop, expected, (status) => (outcome = `HTTP ${status}`)),
         );
       } finally {
-        await this.#store.finish(id, outcome);
+        // The request is already counted. Failing here would throw away the answer it paid for.
+        await this.#store.finish(id, outcome).catch(() => {});
       }
       if (!(next instanceof URL)) return next;
       url = next;

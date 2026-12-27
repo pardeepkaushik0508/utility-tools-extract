@@ -247,15 +247,15 @@ describe('SarkariResult.com adapter', () => {
     detail(
       'sarkariresult-com',
       'latest_jobs',
-      'sarkariresult-listing.html',
+      'sarkariresult-home.html',
       'sarkariresult-detail.html',
     );
 
-  it('reads only the newest list, with the deadline apart from the title', () => {
+  it('reads each homepage section, with the deadline apart from the title', () => {
     const { drafts, skipped } = listing(
       'sarkariresult-com',
       'latest_jobs',
-      fixture('sarkariresult-listing.html'),
+      fixture('sarkariresult-home.html'),
     );
     expect(drafts.map((d) => [d.record.title, d.detailUrl])).toEqual([
       ['Fixture Clerk Online Form 2099', 'https://www.sarkariresult.com/2099/fixture-clerk-2099/'],
@@ -333,7 +333,7 @@ describe('SarkariResult.com adapter', () => {
     const { drafts } = listing(
       'sarkariresult-com',
       'latest_jobs',
-      fixture('sarkariresult-listing.html'),
+      fixture('sarkariresult-home.html'),
     );
     expect(() =>
       ADAPTERS['sarkariresult-com']!.parseDetail!(

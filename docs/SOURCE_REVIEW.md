@@ -57,7 +57,8 @@ Before enabling UPSC, read its website policies page in a browser and, if reuse 
 - Treat it as a pointer to official notices, not as evidence.
 
 **SarkariResult.com**
-- Each section page holds a list of the 100 newest posts and thousands of older links. Only the newest list is read.
+- Only the homepage and articles are requested. The homepage lists about 30 entries for each section; the section pages hold older ones and are not read.
+- Several entries often lead to one article: 230 entries, 196 articles on the page saved on 26 December 2026.
 - Entries that link to another site, or to nothing (`#`), are skipped and counted in `skippedRows`.
 - Many "Download" buttons lead to the site's own copies (`doc.sarkariresults.org.in`, `/upload/`). These are left out, so an official link may be missing where the page offers a copy.
 - It has refused server addresses with HTTP 403. The service then stops asking; the only remedy is to ask the site to allow the server.

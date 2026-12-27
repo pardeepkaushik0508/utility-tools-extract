@@ -21,7 +21,7 @@ Every key is optional, and `AI_PROVIDER_ORDER` changes the order. A provider tha
 4. Dates, amounts and links then go through the same parsers and domain checks as everything else.
 5. Up to two providers are asked. It fills empty fields only.
 
-The answer is stored under a hash of the text, so the same text is never sent twice. After repeated bad answers the text is marked as tried.
+The answer is stored under a hash of the text and the version of the questions, so the same text is never sent twice, whichever model answered. Documents of results, merit lists and document verification are not sent at all, because they name candidates. After repeated bad answers the text is marked as tried.
 
 ## States
 

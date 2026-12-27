@@ -79,6 +79,7 @@ Everything else becomes `needs_review` with its reasons, or stays `verified` unt
 | Changed, but an admin edited that field | The admin's value stays; the difference is added to the post's open `exceptions` |
 | Changed, and the post is published | If the record may be published by itself, the post follows it. Otherwise nothing public changes and every difference becomes an open exception |
 | New, with the headline of another notice but its own document | A separate post; the name of the document is added to the title |
+| New and unofficial, but the portal has read the same page itself | `DUPLICATE`: no second post, nothing changes |
 | Same version, or a repeated delivery | Nothing changes |
 | Older version, or only a headline after details | `IGNORED` |
 | Conflict, warning status or unofficial source | The post waits as `needs_review`; contradicted fields stay empty |
@@ -90,8 +91,10 @@ Contradicted and tentative values are never written.
 `POST` with `application/json`, at most 1 MB:
 
 ```json
-{ "schemaVersion": 1, "deliveryId": "<uuid>", "revision": 1766793600000, "record": { } }
+{ "schemaVersion": 1, "deliveryId": "<uuid>", "revision": 1766793600000, "detailUrl": "https://…", "record": { } }
 ```
+
+`detailUrl` is the notice's own page, or null. It may be left out.
 
 | Header | Value |
 |---|---|
@@ -105,6 +108,16 @@ Contradicted and tentative values are never written.
 | `200 {"success":true,"deliveryId":"…","result":"CREATED\|UPDATED\|DUPLICATE\|IGNORED"}` | Done |
 | 400, 409, 413, 415, 422 | Rejected; not sent again until `POST /api/v1/deliveries/retry` |
 | Anything else, including 401, 404 and redirects | Tried again: after 1 min, 4 min, 16 min … at most 6 h, up to 10 times |
+
+## Asking what is known
+
+`POST …/known`, with the same headers and a signature over this path:
+
+```json
+{ "schemaVersion": 1, "deliveryId": "<uuid>", "pages": [{ "id": "<record id>", "url": "https://…", "category": "results" }] }
+```
+
+At most 100 pages. The answer `{"success":true,"deliveryId":"…","known":["<record id>"]}` names those whose details the portal has: read by its own sources from that address, an official notice it has read, or delivered before. A page counts only for the same kind of notice. Nothing is changed.
 
 ## Replacing a secret
 

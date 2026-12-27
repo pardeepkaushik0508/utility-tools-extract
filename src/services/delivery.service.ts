@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Agent, request, type Dispatcher } from 'undici';
 import { z } from 'zod';
 import type { Env } from '../config/env.ts';
@@ -7,6 +8,7 @@ import type { Logger } from '../utils/logger.ts';
 import { parseRetryAfter } from './http.service.ts';
 import type { Worker } from './scheduler.service.ts';
 import type { Delivery, Store } from './store.service.ts';
+import type { Category } from '../config/constants.ts';
 
 const LEASE_MS = 2 * 60_000;
 const MAX_WAIT_MS = 6 * 3600_000;
@@ -20,9 +22,34 @@ const acknowledgement = z.strictObject({
   result: z.enum(['CREATED', 'UPDATED', 'DUPLICATE', 'IGNORED']),
 });
 
+const lookupAnswer = z.strictObject({
+  success: z.literal(true),
+  deliveryId: z.uuid(),
+  known: z.array(z.string()),
+});
+/** The receiver takes this many pages in one question. */
+export const MAX_LOOKUP = 100;
+/** After a failed question nobody asks again for this long. */
+const LOOKUP_PAUSE_MS = 15 * 60_000;
+export interface Lookup {
+  id: string;
+  url: string;
+  category: Category;
+}
+
 type Outcome =
   | { kind: 'DELIVERED' | 'REJECTED'; detail: string }
   | { kind: 'RETRY'; detail: string; waitMs: number };
+
+/** An answer longer than any real one is cut, and then is not JSON any more. */
+async function textOf(answer: AsyncIterable<Buffer>): Promise<string> {
+  let text = '';
+  for await (const chunk of answer) {
+    text += chunk.toString();
+    if (text.length > MAX_ACK_BYTES) return '';
+  }
+  return text;
+}
 
 /**
  * Sends each new version of a record to UtilityTools. The queue is written together with the record,
@@ -38,6 +65,7 @@ export class DeliveryService implements Worker {
   /** While the receiver fails, all deliveries wait, not only the one that found out. */
   #pausedUntil = 0;
   #failures = 0;
+  #lookupPausedUntil = 0;
 
   constructor(env: Env, store: Store, log: Logger, shutdown: AbortSignal, dispatcher?: Dispatcher) {
     this.#env = env;
@@ -107,35 +135,65 @@ export class DeliveryService implements Worker {
     return true;
   }
 
-  async #send({ id, revision, record }: Delivery): Promise<Outcome> {
-    const url = new URL(this.#env.DELIVERY_URL!);
-    const body = JSON.stringify({ schemaVersion: 1, deliveryId: id, revision, record });
+  /** Redirects are not followed: the request would carry its credentials to another address. */
+  #post(url: URL, id: string, message: object) {
+    const body = JSON.stringify({ schemaVersion: 1, deliveryId: id, ...message });
     const timestamp = Math.floor(Date.now() / 1000);
+    return request(url, {
+      method: 'POST',
+      dispatcher: this.#dispatcher,
+      signal: AbortSignal.any([AbortSignal.timeout(this.#env.REQUEST_TIMEOUT_MS), this.#shutdown]),
+      headers: {
+        'content-type': 'application/json',
+        'user-agent': this.#env.HTTP_USER_AGENT,
+        authorization: `Bearer ${this.#env.DELIVERY_API_KEY}`,
+        'idempotency-key': id,
+        'x-extract-timestamp': String(timestamp),
+        'x-extract-signature': signDelivery(this.#env.DELIVERY_SIGNING_SECRET!, {
+          timestamp,
+          deliveryId: id,
+          path: url.pathname,
+          body,
+        }),
+      },
+      body,
+    });
+  }
+
+  /**
+   * Which of these pages UtilityTools has read already, by record id. Null when it did not answer;
+   * nothing is known then. Without a receiver there is nobody to ask.
+   */
+  async known(pages: Lookup[]): Promise<Set<string> | null> {
+    if (!this.#env.DELIVERY_URL) return new Set();
+    if (Date.now() < this.#lookupPausedUntil) return null;
+    const started = Date.now();
+    let error: string;
+    try {
+      const url = new URL(`${this.#env.DELIVERY_URL.replace(/\/$/, '')}/known`);
+      const id = randomUUID();
+      const res = await this.#post(url, id, { pages });
+      const answer =
+        res.statusCode === 200 ? lookupAnswer.safeParse(JSON.parse(await textOf(res.body))) : null;
+      if (answer?.success && answer.data.deliveryId === id) return new Set(answer.data.known);
+      if (!answer) await res.body.dump({ limit: MAX_ACK_BYTES });
+      error = answer ? 'BAD_ACKNOWLEDGEMENT' : `HTTP_${res.statusCode}`;
+    } catch (err) {
+      error = err instanceof SyntaxError ? 'BAD_ACKNOWLEDGEMENT' : 'UNREACHABLE';
+    }
+    this.#lookupPausedUntil = Date.now() + LOOKUP_PAUSE_MS;
+    this.#log.warn(
+      { operation: 'lookup', errorCode: error, durationMs: Date.now() - started },
+      'UtilityTools could not be asked what it has',
+    );
+    return null;
+  }
+
+  async #send({ id, revision, detailUrl, record }: Delivery): Promise<Outcome> {
+    const url = new URL(this.#env.DELIVERY_URL!);
     const retry = (detail: string, waitMs = 0): Outcome => ({ kind: 'RETRY', detail, waitMs });
     try {
-      // Redirects are not followed: the request would carry its credentials to another address.
-      const res = await request(url, {
-        method: 'POST',
-        dispatcher: this.#dispatcher,
-        signal: AbortSignal.any([
-          AbortSignal.timeout(this.#env.REQUEST_TIMEOUT_MS),
-          this.#shutdown,
-        ]),
-        headers: {
-          'content-type': 'application/json',
-          'user-agent': this.#env.HTTP_USER_AGENT,
-          authorization: `Bearer ${this.#env.DELIVERY_API_KEY}`,
-          'idempotency-key': id,
-          'x-extract-timestamp': String(timestamp),
-          'x-extract-signature': signDelivery(this.#env.DELIVERY_SIGNING_SECRET!, {
-            timestamp,
-            deliveryId: id,
-            path: url.pathname,
-            body,
-          }),
-        },
-        body,
-      });
+      const res = await this.#post(url, id, { revision, detailUrl, record });
       const { statusCode } = res;
       if (statusCode !== 200) {
         await res.body.dump({ limit: MAX_ACK_BYTES });
@@ -144,12 +202,7 @@ export class DeliveryService implements Worker {
         const after = res.headers['retry-after'];
         return retry(detail, after ? parseRetryAfter(String(after)) * 1000 : 0);
       }
-      let text = '';
-      for await (const chunk of res.body as AsyncIterable<Buffer>) {
-        text += chunk.toString();
-        if (text.length > MAX_ACK_BYTES) return retry('BAD_ACKNOWLEDGEMENT');
-      }
-      const ack = acknowledgement.safeParse(JSON.parse(text));
+      const ack = acknowledgement.safeParse(JSON.parse(await textOf(res.body)));
       // Any other page that answers 200 must not count as delivered.
       if (!ack.success || ack.data.deliveryId !== id) return retry('BAD_ACKNOWLEDGEMENT');
       return { kind: 'DELIVERED', detail: ack.data.result };

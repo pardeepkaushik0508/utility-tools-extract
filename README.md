@@ -74,6 +74,7 @@ Reports:
 
 - [Phase 2 audit](docs/PHASE_2_AUDIT.md), with the before and after table
 - [Request budget](docs/REQUEST_BUDGET.md)
+- [Homepage-first discovery](docs/HOMEPAGE_FIRST_REPORT.md), measured before and after
 - [Data coverage](docs/DATA_COVERAGE.md)
 - [AI extraction](docs/AI_EXTRACTION.md)
 - [PDF extraction](docs/PDF_EXTRACTION.md)

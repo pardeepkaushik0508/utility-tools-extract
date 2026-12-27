@@ -50,6 +50,8 @@ function memoryStore() {
     },
     finish: (id: string, result: string) => void (answers.get(id)!.result = result),
     abort: (id: string) => void answers.delete(id),
+    held: (pages: { id: string; url: string }[]) =>
+      pages.filter((p) => p.url.includes('held')).map((p) => p.id),
   };
 }
 const quiet = { error: () => {} };
@@ -116,6 +118,31 @@ describe('from source to UtilityTools', () => {
     await t.deliverAll();
     expect(store.applied.at(-1)!.record.title).toBe('Corrected title');
     expect(store.applied.at(-1)!.revision).toBeGreaterThan(store.applied[0]!.revision);
+    for (const secret of Object.values(t.keys)) expect(t.logs()).not.toContain(secret);
+  });
+
+  it('asks, signed, which pages the receiver has, and trusts no other answer', async () => {
+    const { handler } = receiver();
+    let status = 0;
+    const t = await delivering((keys) => {
+      const inner = handler(keys);
+      return (req, res) => (status ? res.writeHead(status).end('<html>') : inner(req, res));
+    });
+    const page = (digit: string, slug: string) => ({
+      id: `upsc_${digit.repeat(24)}`,
+      url: `https://www.upsc.gov.in/${slug}`,
+      category: 'results' as const,
+    });
+    const pages = [page('1', 'held'), page('2', 'other')];
+    expect(await t.delivery.known(pages)).toEqual(new Set([pages[0]!.id]));
+    for (status of [200, 404, 500]) expect(await t.start().known(pages)).toBeNull();
+    // After a failure it does not ask again at once.
+    const delivery = t.start();
+    expect(await delivery.known(pages)).toBeNull();
+    status = 0;
+    expect(await delivery.known(pages)).toBeNull();
+    vi.useFakeTimers({ now: Date.now() + 16 * MINUTE, toFake: ['Date'] });
+    expect(await delivery.known(pages)).toEqual(new Set([pages[0]!.id]));
     for (const secret of Object.values(t.keys)) expect(t.logs()).not.toContain(secret);
   });
 

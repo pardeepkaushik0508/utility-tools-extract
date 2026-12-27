@@ -304,9 +304,14 @@ describe('queue', () => {
     expect((await store.claim(1, false))!.recordId).toBe('r1'); // ...and returns if it was never finished.
     await store.complete('DETAIL|r1');
     expect((await store.claim(DAY_MS, false))!.recordId).toBe('r2');
-    // Two days on, a steady flow of urgent work no longer holds back the oldest job.
+    // Two days on, fresh results still come before the backlog...
     at(now + 49 * HOUR);
-    for (const n of [2, 5]) await store.complete(`DETAIL|r${n}`);
+    await store.complete('DETAIL|r2');
+    await store.enqueue(job(1, { recordId: 'news' }));
+    expect((await store.claim(DAY_MS, false))!.recordId).toBe('news');
+    // ...but in the end a steady flow of urgent work no longer holds back the oldest job.
+    at(now + 9 * DAY_MS);
+    for (const id of ['news', 'r5']) await store.complete(`DETAIL|${id}`);
     await store.enqueue(job(1, { recordId: 'fresh' }));
     expect((await store.claim(1, false))!.recordId).toBe('r9');
   });

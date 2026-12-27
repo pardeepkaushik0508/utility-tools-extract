@@ -6,6 +6,7 @@
 const { mongoose } = require('../../db/connection');
 const GovPost = require('../../db/models/GovPost');
 const GovSource = require('../../db/models/GovSource');
+const GovSourceDoc = require('../../db/models/GovSourceDoc');
 const pipeline = require('./pipeline');
 const publicCache = require('./publicCache');
 const rules = require('./rules');
@@ -206,7 +207,43 @@ async function publish(postId, record) {
   await pipeline.adminAction(String(postId), 'publish', 'data-extract');
 }
 
-async function apply({ revision, record }) {
+/** The same page with and without "www." and the last slash: sites and feeds write it either way. */
+function spellings(url) {
+  const u = new URL(url);
+  const host = u.hostname.replace(/^www\./, '');
+  const path = u.pathname.replace(/\/$/, '');
+  return [host, `www.${host}`].flatMap((h) => [path, `${path}/`].map((p) => `https://${h}${p}${u.search}`));
+}
+
+/**
+ * Of these pages ({ id, url, category }), those whose details the portal has: delivered before, read from
+ * the same address by its own sources, or an official notice it has read. Returns Map(id -> post id).
+ * Only an exact address counts, and only for the same kind of notice: one page serves a job and its result,
+ * and a similar headline proves nothing.
+ */
+async function findHeld(pages) {
+  const urls = [...new Set(pages.flatMap((p) => spellings(p.url)))];
+  const [delivered, docs, notices] = await Promise.all([
+    Extract.find({ _id: { $in: pages.map((p) => p.id) }, 'record.extraction.level': 'DETAIL' }, 'postId').lean(),
+    GovSourceDoc.find({ url: { $in: urls }, status: 'extracted', postId: { $ne: null } }, 'url postId').lean(),
+    GovPost.find({ 'links.notification': { $in: urls }, docHash: { $exists: true } }, 'links.notification').lean(),
+  ]);
+  const found = [...docs.map((d) => [d.url, d.postId]), ...notices.map((p) => [p.links.notification, p._id])];
+  const ids = [...delivered.map((d) => d.postId), ...found.map(([, id]) => id)];
+  const posts = new Map((await GovPost.find({ _id: { $in: ids }, titleOnly: { $ne: true }, detailsPending: { $ne: true }, status: { $ne: 'extraction_pending' } }, 'kind').lean()).map((p) => [String(p._id), p]));
+  const held = new Map();
+  for (const { id, url, category } of pages) {
+    const own = delivered.find((d) => d._id === id && posts.has(String(d.postId)));
+    const same = new Set(spellings(url));
+    const read = found.find(([u, postId]) => same.has(u) && posts.get(String(postId))?.kind === (KINDS[category] || 'notice'));
+    if (own || read) held.set(id, own ? own.postId : read[1]);
+  }
+  return held;
+}
+const held = async (pages) => [...(await findHeld(pages)).keys()];
+
+/** `detailUrl`: the page of its own, which a record known only from a listing does not name itself. */
+async function apply({ revision, record, detailUrl }) {
   const known = await Extract.findById(record.id).lean();
   if (known) {
     if (known.fingerprint === record.fingerprint) return 'DUPLICATE';
@@ -214,7 +251,16 @@ async function apply({ revision, record }) {
     if (revision < known.revision) return 'IGNORED';
     if (known.record.extraction.level === 'DETAIL' && record.extraction.level === 'LISTING') return 'IGNORED';
   }
+  const save = (postId) => Extract.updateOne({ _id: record.id }, { $set: { postId, revision, fingerprint: record.fingerprint, record, receivedAt: new Date() } }, { upsert: true });
   let post = known && (await GovPost.findById(known.postId, '_id').lean());
+  // An unofficial copy of a page the portal has read itself: no second post, and nothing new to say.
+  if (!post && record.verification.evidenceAuthority !== 'OFFICIAL') {
+    const postId = (await findHeld([{ id: record.id, url: detailUrl || record.source.url, category: record.category }])).get(record.id);
+    if (postId) {
+      await save(postId);
+      return 'DUPLICATE';
+    }
+  }
   let created = false;
   if (!post) {
     const { source } = record;
@@ -244,12 +290,16 @@ async function apply({ revision, record }) {
   await review(post._id, record);
   if (automatic) await publish(post._id, record);
   publicCache.expire();
-  await Extract.updateOne({ _id: record.id }, { $set: { postId: post._id, revision, fingerprint: record.fingerprint, record, receivedAt: new Date() } }, { upsert: true });
+  await save(post._id);
   if (created) return 'CREATED';
   return changes || known ? 'UPDATED' : 'DUPLICATE';
 }
 
+let indexed;
 async function begin(id, version) {
+  // Production connects with autoIndex off; without these, answers would never expire.
+  indexed ||= Promise.all([Delivery.createIndexes(), Extract.createIndexes()]).catch((error) => { indexed = null; throw error; });
+  await indexed;
   const now = new Date();
   try {
     await Delivery.create({ _id: id, version, startedAt: now, at: now });
@@ -269,4 +319,4 @@ async function begin(id, version) {
 const finish = (id, result) => Delivery.updateOne({ _id: id }, { $set: { result } });
 const abort = (id) => Delivery.deleteOne({ _id: id, result: null });
 
-module.exports = { begin, apply, finish, abort, fieldsOf, titleOf };
+module.exports = { begin, apply, finish, abort, held, fieldsOf, titleOf };

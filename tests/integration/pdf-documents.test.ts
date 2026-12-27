@@ -73,6 +73,30 @@ describe('an advertisement with a block for each post', () => {
     expect(page('applicationFees.general')).toEqual(['3']);
   });
 
+  it('reads counts from the name and from the last row of a table by department', () => {
+    const page = [
+      '1. | Name of post: Fixture Driver– 5 posts',
+      'Sr. No. | Name of Department | Number',
+      'UR | ST | SC | OBC | EWS',
+      '1. | Directorate of Fixtures | 3 | 2 | 0 | 0 | 1 | 0',
+      '2. | Fixture Office | 2 | 1 | 1 | 0 | 0 | 0',
+      'Total | 5 | 3 | 1 | 0 | 1 | 0',
+      '2. Name of post: Cook – Helper – 1 post',
+      'Number of posts: 1 post(OBC- 1).',
+      '(5) | The application fee will be charged as below:',
+      'UR | SC/ST | OBC | PwD | EWS',
+      'Level 1 to 3 of the Pay Rules | 200 | 50 | 100 | Nil | 100',
+    ].join('\n');
+    const r = apply({ pages: [page] });
+    expect(r.totalVacancies).toBe(6);
+    expect(r.vacancies).toMatchObject([
+      { post: 'Fixture Driver', total: 5, general: 3, st: 1, sc: 0, obc: 1, ews: 0 },
+      { post: 'Cook – Helper', total: 1, obc: 1, general: null },
+    ]);
+    expect(r.applicationFees).toMatchObject({ general: { amount: 200 }, st: { amount: 50 } });
+    expect(r.verification.conflicts).toEqual([]);
+  });
+
   it('reports category numbers that do not add up', () => {
     const wrong = fixture('gssc-advertisement.txt').replace('UR-13', 'UR-12').split('\f');
     const r = apply({ pages: wrong });

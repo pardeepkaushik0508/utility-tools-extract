@@ -131,7 +131,9 @@ interface PostBlock {
   pay: { page: number; value: string; line: string } | null;
   requirement: { page: number; value: string } | null;
 }
-const POST_NAME = /^(?:\d{1,2}[.)]\s*)?name of (?:the )?posts?\s*[:|–-]\s*([^|]+)$/i;
+const POST_NAME = /^(?:\d{1,2}[.)]\s*(?:\|\s*)?)?name of (?:the )?posts?\s*[:|–-]\s*([^|]+)$/i;
+/** "Driver – 52 posts" */
+const COUNT_IN_NAME = /^(.+?)\s*[–-]\s*(\d[\d,]*)\s*(?:posts?|पद)$/i;
 const POST_COUNT =
   /^(?:total )?(?:number|no\.?) of (?:posts?|vacanc\w+)\s*[:|–-]?\s*\|?\s*(\d[\d,]*)\b/i;
 const BREAKDOWN = /\b(UR|GEN|OBC|EWS|SC|ST)\s*[-–:=]\s*(\d+)/gi;
@@ -244,6 +246,7 @@ function setTotal(record: Notification, n: number, line: string): void {
 function readPosts(lines: Line[]): PostBlock[] {
   const posts: PostBlock[] = [];
   let post: PostBlock | undefined;
+  let categories: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     const { page, text } = lines[i]!;
     const known = english(text);
@@ -251,8 +254,13 @@ function readPosts(lines: Line[]): PostBlock[] {
       POST_NAME.test(known) &&
       !/^(?:number|no\.?|ur|total)\b/i.test(POST_NAME.exec(known)![1]!)
     ) {
-      const name = clean(text.slice(text.search(/[:|–-]/) + 1));
-      post = { page, post: name, count: null, breakdown: null, pay: null, requirement: null };
+      const full = clean(
+        text.replace(/^\d{1,2}[.)]\s*(?:\|\s*)?/, '').replace(/^[^:|–-]*[:|–-]\s*/, ''),
+      );
+      const [, name = full, total] = COUNT_IN_NAME.exec(full) ?? [];
+      const count = total ? { page, line: text, total: Number(total.replaceAll(',', '')) } : null;
+      categories = [];
+      post = { page, post: name, count, breakdown: null, pay: null, requirement: null };
       posts.push(post);
       continue;
     }
@@ -264,6 +272,15 @@ function readPosts(lines: Line[]): PostBlock[] {
       const full = [text, lines[i + 1]?.text ?? ''].join(' ');
       const inside = /^[^(]*\(([^)]*)\)/.exec(full)?.[1];
       if (inside && english(inside).match(BREAKDOWN)) post.breakdown ??= { page, text: inside };
+    }
+    // The post's share of each department, closed by "Total | all | UR | ST | …".
+    const cells = cellsOf(known);
+    if (cells.length > 2 && cells.every((c) => /^(?:ur|gen|obc|ews|sc|st)$/i.test(c)))
+      categories = cells;
+    else if (/^total$/i.test(cells[0]!) && categories.length === cells.length - 2) {
+      const [total, ...parts] = cells.slice(1);
+      if (cells.slice(1).every(isCount) && Number(total) === post.count?.total)
+        post.breakdown ??= { page, text: parts.map((n, c) => `${categories[c]!}-${n}`).join(', ') };
     }
     const [, label, value] = LABELLED.exec(text) ?? [];
     if (label && value && /\d/.test(value)) {
@@ -434,10 +451,14 @@ export function applyPdf(
           if (cells.length > 1 && cells.every((c) => FEE_COLUMN.test(english(c).toLowerCase())))
             feeHeader = cells;
           else if (
-            cells.length === feeHeader.length &&
-            cells.every((c) => FEE_CELL.test(english(c)))
+            feeHeader.length &&
+            // The pay level the row is for can stand in front.
+            [0, 1].includes(cells.length - feeHeader.length) &&
+            cells.slice(-feeHeader.length).every((c) => FEE_CELL.test(english(c)))
           )
-            cells.forEach((cell, n) => applyFee(record, feeHeader[n]!, cell));
+            cells
+              .slice(-feeHeader.length)
+              .forEach((cell, n) => applyFee(record, feeHeader[n]!, cell));
           else if (
             label &&
             value &&

@@ -22,13 +22,16 @@ describe('read endpoints', () => {
   it('describes the service, sources, categories and statistics', async () => {
     const t = setup();
     const status = body(await t.get('/api/v1/status'));
-    expect(status.data.sources).toEqual({ registered: 6, enabled: ['upsc'] });
+    expect(status.data.sources).toEqual({ registered: 9, enabled: ['upsc'] });
     const sources = body(await t.get('/api/v1/sources'));
-    expect(sources.meta.count).toBe(6);
+    expect(sources.meta.count).toBe(9);
     const statuses = Object.fromEntries(sources.data.map((s: any) => [s.id, s.health.status]));
     expect(statuses).toEqual({
       upsc: 'ACTIVE',
       hssc: 'PENDING_REVIEW',
+      gssc: 'DISABLED',
+      mcc: 'PENDING_REVIEW',
+      nsp: 'PENDING_REVIEW',
       'sarkariresult-com-cm': 'PENDING_REVIEW',
       'sarkariresult-com': 'ACCESS_DENIED',
       ssc: 'PENDING_REVIEW',

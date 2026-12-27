@@ -39,7 +39,13 @@ try {
   process.exit(1);
 }
 const http = new HttpService(env, shutdown.signal, store);
-const service = new ExtractionService(env, http, store, new AiService(env, store, log), log);
+const service = new ExtractionService(
+  env,
+  http,
+  store,
+  new AiService(env, store, log, shutdown.signal),
+  log,
+);
 const scheduler = new Scheduler(service, log);
 const delivery = new DeliveryService(env, store, log, shutdown.signal);
 const deliveries = new Scheduler(delivery, log);

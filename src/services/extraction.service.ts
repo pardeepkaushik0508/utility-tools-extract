@@ -1,4 +1,3 @@
-import Anthropic from '@anthropic-ai/sdk';
 import { ADAPTERS } from '../adapters/index.ts';
 import {
   CATEGORIES,
@@ -6,6 +5,7 @@ import {
   DEADLINE_WINDOW_DAYS,
   DETAIL_TTL_MS,
   MAX_LISTING_ITEMS,
+  MAX_NOTICE_AGE_DAYS,
   MAX_STALE_MS,
   SIGNAL_SPACING_MS,
   type Category,
@@ -29,7 +29,7 @@ import type {
   SignalRequest,
   SyncRequest,
 } from '../validators/request.schema.ts';
-import type { AiService } from './ai.service.ts';
+import { AiUnavailable, type AiService } from './ai.service.ts';
 import { coverage, deadlines } from './coverage.ts';
 import {
   compareWithKnown,
@@ -93,6 +93,7 @@ interface ExtractResult {
 }
 
 const TIMED_OUT = Symbol('timed out');
+const HOUR_MS = 60 * 60_000;
 const JOB_LEASE_MS = 10 * 60_000;
 const MAX_AI_ATTEMPTS = 3;
 
@@ -107,6 +108,17 @@ function daysToDeadline(r: Notification, now: number): number | null {
   return days.length ? Math.min(...days) : null;
 }
 
+const parserFailed = () =>
+  new AppError('SOURCE_PARSER_CHANGED', 502, 'Rows were present but none could be read.');
+
+/** False for closed notices, and for old ones that name no open deadline. */
+function worthReading(r: Notification, now: number): boolean {
+  if (r.verification.status === 'EXPIRED') return false;
+  const published = r.source.publishedAt?.date;
+  const age = published ? now - Date.parse(published) : 0;
+  return age <= MAX_NOTICE_AGE_DAYS * DAY_MS || daysToDeadline(r, now) !== null;
+}
+
 export class ExtractionService {
   readonly health: HealthService;
   /** Set by the scheduler; called whenever work is queued. */
@@ -119,7 +131,7 @@ export class ExtractionService {
   readonly #ai: AiService;
   readonly #log: Logger;
   readonly #pages: LruMap<CachedPage>;
-  readonly #inFlight = new Map<string, Promise<Page<unknown>>>();
+  readonly #inFlight = new Map<string, { view: string; page: Promise<Page<unknown>> }>();
   readonly #global: Limiter;
   readonly #startedAt = Date.now();
   readonly #stats = {
@@ -181,17 +193,17 @@ export class ExtractionService {
   // ---- saved pages -----------------------------------------------------------------------------
 
   /** The saved copy, parsed. Memory only avoids parsing again; the store is what counts. */
-  async #load<T>(key: string, parse: Parser<T>): Promise<CachedPage | undefined> {
+  async #load<T>(key: string, parse: Parser<T>, view = key): Promise<CachedPage | undefined> {
     const fetchedAt = await this.#store.pageFetchedAt(key);
     if (fetchedAt === undefined) return undefined;
-    const parsed = this.#pages.get(key);
+    const parsed = this.#pages.get(view);
     if (parsed?.fetchedAt === fetchedAt) return parsed;
     const saved = await this.#store.page(key);
     if (!saved) return undefined;
     try {
       const { body, ...rest } = saved;
       const entry: CachedPage = { ...rest, value: await this.#parse(parse, body) };
-      this.#pages.set(key, entry);
+      this.#pages.set(view, entry);
       return entry;
     } catch (err) {
       if (err instanceof AppError && err.code === 'STORAGE_UNAVAILABLE') throw err;
@@ -203,18 +215,22 @@ export class ExtractionService {
     return this.#store.timings.time('parsing', () => parse(body));
   }
 
-  /** Saved page, or one shared fetch. A failed refresh falls back to the previous copy. */
+  /**
+   * Saved page, or one shared fetch. A failed refresh falls back to the previous copy.
+   * `view` names what `parse` makes of the page: one page can hold several categories.
+   */
   async #page<T>(
     source: SourceConfig,
     url: string,
     parse: Parser<T>,
     options: FetchOptions,
     key = url,
+    view = key,
   ): Promise<Page<T>> {
     const isListing = key === url;
     // Taken first, so a copy saved while this call was looking is recognised as new.
     const since = Date.now();
-    const entry = this.#env.CACHE_ENABLED ? await this.#load(key, parse) : undefined;
+    const entry = this.#env.CACHE_ENABLED ? await this.#load(key, parse, view) : undefined;
     const age = entry ? Date.now() - entry.fetchedAt : Infinity;
     const ttl = isListing ? this.#env.CACHE_TTL_SECONDS * 1000 : DETAIL_TTL_MS;
     if (entry && !options.force && age < ttl) {
@@ -229,25 +245,30 @@ export class ExtractionService {
     const running = this.#inFlight.get(key);
     if (running) {
       await this.#store.count('duplicateRequestsPrevented');
-      return (await running) as Page<T>;
+      const page = await running.page;
+      if (running.view === view) return page as Page<T>;
+      const own = await this.#load(key, parse, view);
+      if (own) return { ...page, value: own.value as T, cached: true };
+      throw page.staleBecause ?? parserFailed();
     }
 
     this.#stats.cacheMisses++;
     const usable = age < (isListing ? 0 : DETAIL_TTL_MS) + MAX_STALE_MS ? entry : undefined;
     const reason = options.reason ?? (entry ? 'CACHE_REFRESH' : 'FIRST_FETCH');
-    const job = this.#refresh(source, url, key, parse, usable, {
+    const page = this.#refresh(source, url, key, view, parse, usable, {
       ...options,
       reason,
       since,
     }).finally(() => this.#inFlight.delete(key));
-    this.#inFlight.set(key, job);
-    return job;
+    this.#inFlight.set(key, { view, page });
+    return page;
   }
 
   async #refresh<T>(
     source: SourceConfig,
     url: string,
     key: string,
+    view: string,
     parse: Parser<T>,
     entry: CachedPage | undefined,
     { reason, since, probe, pdf }: FetchOptions & { reason: Reason; since: number },
@@ -286,7 +307,7 @@ export class ExtractionService {
       if (result.notModified) {
         this.#stats.upstreamNotModified++;
         await this.#store.touchPage(key, fetchedAt);
-        this.#pages.set(key, { ...entry!, fetchedAt });
+        this.#pages.set(view, { ...entry!, fetchedAt });
         await this.health.success(source.id);
         await log('not_modified');
         return { value: entry!.value as T, fetchedAt, cached: true, staleBecause: null };
@@ -298,13 +319,13 @@ export class ExtractionService {
       }
       const { etag, lastModified } = result;
       await this.#store.savePage(key, url, { body: result.body, fetchedAt, etag, lastModified });
-      this.#pages.set(key, { value, fetchedAt, etag, lastModified });
+      this.#pages.set(view, { value, fetchedAt, etag, lastModified });
       await this.health.success(source.id);
       await log('ok');
       return { value, fetchedAt, cached: false, staleBecause: null };
     } catch (raw) {
       const err = toAppError(raw);
-      const saved = err.code === 'ALREADY_SAVED' && (await this.#load(key, parse));
+      const saved = err.code === 'ALREADY_SAVED' && (await this.#load(key, parse, view));
       if (saved) {
         return {
           value: saved.value as T,
@@ -351,15 +372,11 @@ export class ExtractionService {
         url,
       });
       if (!drafts.length && skipped) {
-        throw new AppError(
-          'SOURCE_PARSER_CHANGED',
-          502,
-          'Rows were present but none could be read.',
-        );
+        throw parserFailed();
       }
       return { drafts: drafts.slice(0, MAX_LISTING_ITEMS), skipped };
     };
-    return { url, parse };
+    return { url, parse, view: `${url}|${category}` };
   }
 
   /** A fresh response is mined completely, whatever part of it the caller asked for. */
@@ -368,9 +385,16 @@ export class ExtractionService {
     category: Category,
     options: FetchOptions = {},
   ): Promise<Page<ParsedListing>> {
-    const { url, parse } = this.#listingPage(source, category);
-    const page = await this.#page(source, url, parse, options);
-    if (!page.cached) await this.#ingest(source, page);
+    const { url, parse, view } = this.#listingPage(source, category);
+    const page = await this.#page(source, url, parse, options, url, view);
+    if (page.cached) return page;
+    await this.#ingest(source, page);
+    for (const other of Object.keys(source.listings) as Category[]) {
+      if (other === category || source.listings[other] !== source.listings[category]) continue;
+      const sibling = this.#listingPage(source, other);
+      const saved = await this.#load(url, sibling.parse, sibling.view);
+      if (saved) await this.#ingest(source, { ...page, value: saved.value as ParsedListing });
+    }
     return page;
   }
 
@@ -394,7 +418,7 @@ export class ExtractionService {
             : this.#pdfUrl(source, listing)
               ? 'PDF'
               : null;
-        if (kind && !hasDetails && listing.verification.status !== 'EXPIRED') {
+        if (kind && !hasDetails && worthReading(listing, page.fetchedAt)) {
           jobs.push({
             kind,
             sourceId: source.id,
@@ -760,10 +784,68 @@ export class ExtractionService {
     return next;
   }
 
+  /**
+   * Queues every listing of the enabled sources that was not fetched for the planned interval, so
+   * news is found even if no signal arrives; returns when the next one is due. What was fetched, and
+   * when, is in the database: a restart neither repeats nor forgets a refresh.
+   */
+  async #queueRefreshes(): Promise<number | null> {
+    if (!this.#env.AUTO_REFRESH) return null;
+    const pages = SOURCES.filter((s) => ADAPTERS[s.id] && isEnabled(s, this.#env)).flatMap(
+      (source) => {
+        const categories = Object.keys(source.listings) as Category[];
+        // One job per page, for the most important category on it.
+        const first = new Map<string, Category>();
+        for (const c of categories.sort((a, b) => CATEGORY_PRIORITY[a] - CATEGORY_PRIORITY[b]))
+          if (!first.has(source.listings[c]!)) first.set(source.listings[c]!, c);
+        return [...first.values()].map((category) => ({ source, category }));
+      },
+    );
+    if (!pages.length) return null;
+    // Listings may take half the budget at most; the rest is for details and documents.
+    const perDay = Math.max(1, Math.floor(this.#env.MAX_REQUESTS_PER_24_HOURS / 2));
+    const interval = Math.max(
+      this.#env.REFRESH_INTERVAL_HOURS * HOUR_MS,
+      (pages.length * DAY_MS) / perDay,
+    );
+    const now = Date.now();
+    const queued = new Set((await this.#store.jobs()).map((j) => j.key));
+    let next: number | null = null;
+    for (const { source, category } of pages) {
+      const { url } = this.#listingPage(source, category);
+      const due = ((await this.#store.pageFetchedAt(url)) ?? 0) + interval;
+      if (due > now) next = Math.min(next ?? due, due);
+      else if (!queued.has(`LISTING|${source.id}|${category}`))
+        await this.#store.enqueue({
+          kind: 'LISTING',
+          sourceId: source.id,
+          category,
+          recordId: null,
+          reason: 'SCHEDULED_REFRESH',
+          priority: CATEGORY_PRIORITY[category],
+        });
+    }
+    return next;
+  }
+
+  /** Now during operating hours, otherwise when they next begin. India has no daylight saving. */
+  #opensAt(now: number): number {
+    const [from, to] = this.#env.OPERATING_HOURS;
+    const midnight = Date.parse(`${todayInIndia(now)}T00:00:00+05:30`);
+    if (now < midnight + from * HOUR_MS) return midnight + from * HOUR_MS;
+    return now < midnight + to * HOUR_MS ? now : midnight + DAY_MS + from * HOUR_MS;
+  }
+
   /** Runs the most urgent eligible job. False when nothing may run now. */
   async runNextJob(): Promise<boolean> {
     await this.#queueDeadlineChecks();
-    const job = await this.#store.claim(JOB_LEASE_MS, this.#ai.state === 'READY');
+    await this.#queueRefreshes();
+    const now = Date.now();
+    const job = await this.#store.claim(
+      JOB_LEASE_MS,
+      this.#ai.state === 'READY',
+      this.#opensAt(now) <= now,
+    );
     if (!job) return false;
     try {
       await (job.kind === 'AI' ? this.#readWithAi(job) : this.#fetchFor(job));
@@ -777,8 +859,8 @@ export class ExtractionService {
   }
 
   async #savedDraft(source: SourceConfig, job: Job) {
-    const { url, parse } = this.#listingPage(source, job.category);
-    const saved = await this.#load(url, parse);
+    const { url, parse, view } = this.#listingPage(source, job.category);
+    const saved = await this.#load(url, parse, view);
     const draft = (saved?.value as ParsedListing | undefined)?.drafts.find(
       (d) => d.record.id === job.recordId,
     );
@@ -884,9 +966,7 @@ export class ExtractionService {
         await this.#ai.read(text);
       } catch (err) {
         // Outages and key problems are not the page's fault, so they do not use up its attempts.
-        const outside =
-          err instanceof Anthropic.APIError && !(err instanceof Anthropic.BadRequestError);
-        if (outside || job.attempts + 1 < MAX_AI_ATTEMPTS) throw err;
+        if (err instanceof AiUnavailable || job.attempts + 1 < MAX_AI_ATTEMPTS) throw err;
         await this.#ai.giveUp(text);
       }
     }
@@ -901,13 +981,11 @@ export class ExtractionService {
   }
 
   async #postpone(job: Job, raw: unknown): Promise<void> {
-    const outside =
-      raw instanceof Anthropic.APIError && !(raw instanceof Anthropic.BadRequestError);
     const err = toAppError(raw);
     const minutes = (n: number) => n * 60_000;
     let attempts = job.attempts;
     let wait: number;
-    if (outside) wait = minutes(60);
+    if (raw instanceof AiUnavailable) wait = Math.max(raw.retryAt - Date.now(), minutes(1));
     else if (['SOURCE_ACCESS_DENIED', 'SOURCE_DISABLED'].includes(err.code))
       wait = DAY_MS; // Only looks at local state then; a suspended source is not contacted.
     else if (
@@ -926,7 +1004,7 @@ export class ExtractionService {
       wait = job.kind === 'LISTING' ? DAY_MS : DETAIL_TTL_MS; // Repeating soon would not help.
     else wait = Math.min(minutes(15) * 4 ** attempts++, DAY_MS);
     await this.#store.reschedule(job.key, Date.now() + wait, attempts);
-    const errorCode = outside ? 'AI_UNAVAILABLE' : err.code;
+    const errorCode = raw instanceof AiUnavailable ? 'AI_UNAVAILABLE' : err.code;
     await this.#store.log({
       operation: 'JOB',
       sourceId: job.sourceId,
@@ -949,17 +1027,20 @@ export class ExtractionService {
 
   /** The earliest time any queued work or deadline check may run; null when there is none. */
   async nextWorkAt(): Promise<number | null> {
-    // First, because it can add jobs.
+    // First, because they can add jobs.
     const deadline = await this.#queueDeadlineChecks();
+    const refresh = await this.#queueRefreshes();
+    const opens = this.#opensAt(Date.now());
     const { nextRequestAt, nextUrgentRequestAt } = await this.#store.budget();
     const times = (await this.#store.jobs())
       .filter((j) => j.kind !== 'AI' || this.#ai.state === 'READY')
       .map((j) => {
         if (j.kind === 'AI') return j.notBefore;
         const free = URGENT_REASONS.includes(j.reason) ? nextUrgentRequestAt : nextRequestAt;
-        return Math.max(j.notBefore, free);
+        return Math.max(j.notBefore, free, opens);
       });
     if (deadline !== null) times.push(deadline);
+    if (refresh !== null) times.push(refresh);
     return times.length ? Math.min(...times) : null;
   }
 
@@ -1129,6 +1210,7 @@ export class ExtractionService {
       reserved: b.reservedForUrgent,
       available: Math.max(0, b.remaining - b.reservedForUrgent),
       windowHours: 24,
+      indiaDay: b.indiaDay,
       nextAvailableAt: b.nextRequestAt > Date.now() ? iso(b.nextRequestAt) : null,
     };
   }
@@ -1262,7 +1344,7 @@ export class ExtractionService {
       },
       ai: {
         state: this.#ai.state,
-        model: this.#env.AI_MODEL,
+        providers: await this.#ai.report(),
         calls: await this.#store.counter('aiCalls'),
         resultsReused: await this.#store.counter('aiResultsReused'),
         processedRecords: rows.reduce((sum, r) => sum + r.ai, 0),

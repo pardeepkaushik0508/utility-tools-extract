@@ -1,9 +1,18 @@
-import Anthropic from '@anthropic-ai/sdk';
-import { betaZodOutputFormat } from '@anthropic-ai/sdk/helpers/beta/zod';
+import type Anthropic from '@anthropic-ai/sdk';
+import type { Dispatcher } from 'undici';
 import type { Env } from '../config/env.ts';
-import { FACT_FIELDS, pageFacts, type PageFacts } from '../extractors/facts.extractor.ts';
+import {
+  combine,
+  FACT_FIELDS,
+  isGrounded,
+  pageFacts,
+  storedFacts,
+  type PageFacts,
+} from '../extractors/facts.extractor.ts';
+import { todayInIndia } from '../extractors/finalize.ts';
 import { sha256 } from '../extractors/record.ts';
 import type { Logger } from '../utils/logger.ts';
+import { createProviders, ProviderError, sizeOf, type Provider } from './ai.providers.ts';
 import type { Store } from './store.service.ts';
 
 /** Change when the instructions change, so earlier answers are not reused. */
@@ -23,84 +32,208 @@ Leave out anything the page does not state. Do not infer, calculate, translate o
 
 category: the kind of notification the page is about, or null if it is unclear.`;
 
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+
 export type AiState = 'READY' | 'OFF' | 'NO_API_KEY';
+
+/** No provider can be asked now. That is not the text's fault, so it costs the text no attempt. */
+export class AiUnavailable extends Error {
+  readonly retryAt: number;
+  constructor(retryAt: number) {
+    super('No AI provider is available now');
+    this.retryAt = retryAt;
+  }
+}
+
+/** How long to leave a provider or model alone. Failures in a row double the pause. */
+function pauseMs({ kind, waitMs }: ProviderError, failures: number): number {
+  const doubling = Math.min(2 ** failures, 360) * MINUTE_MS;
+  switch (kind) {
+    case 'RATE':
+      return waitMs ? Math.min(waitMs + 1000, 48 * HOUR_MS) : doubling;
+    case 'QUOTA':
+      return waitMs ? Math.min(waitMs + 1000, 48 * HOUR_MS) : HOUR_MS;
+    case 'AUTH':
+      return 6 * HOUR_MS;
+    case 'MODEL':
+      return 24 * HOUR_MS;
+    case 'BUSY':
+      return Math.max(waitMs, doubling);
+    case 'INVALID': // One bad answer says little about the model.
+      return failures >= 3 ? doubling : 0;
+    case 'TOO_LARGE':
+      return 0;
+  }
+}
 
 /** Reads text already saved here. It has no tools, so page content cannot make it fetch anything. */
 export class AiService {
   readonly state: AiState;
-  readonly #client: Anthropic | undefined;
-  readonly #env: Env;
+  readonly #providers: Provider[];
   readonly #store: Store;
   readonly #log: Logger;
 
-  constructor(env: Env, store: Store, log: Logger, client?: Anthropic) {
-    this.#env = env;
+  constructor(
+    env: Env,
+    store: Store,
+    log: Logger,
+    shutdown: AbortSignal,
+    test: { client?: Anthropic | undefined; dispatcher?: Dispatcher | undefined } = {},
+  ) {
     this.#store = store;
     this.#log = log;
-    const usable = env.AI_EXTRACTION && (client ?? env.ANTHROPIC_API_KEY);
-    this.state = usable ? 'READY' : env.AI_EXTRACTION ? 'NO_API_KEY' : 'OFF';
-    if (usable) {
-      this.#client =
-        client ??
-        new Anthropic({
-          apiKey: env.ANTHROPIC_API_KEY!,
-          // Fixed, so an inherited ANTHROPIC_BASE_URL cannot redirect the key and page text.
-          baseURL: 'https://api.anthropic.com',
-          timeout: 180_000,
-          maxRetries: 1,
-        });
-    }
+    this.#providers = env.AI_EXTRACTION
+      ? createProviders(env, { shutdown, dispatcher: test.dispatcher }, test.client)
+      : [];
+    this.state = !env.AI_EXTRACTION ? 'OFF' : this.#providers.length ? 'READY' : 'NO_API_KEY';
   }
 
-  #hash = (text: string) => sha256(`${PROMPT_VERSION}|${this.#env.AI_MODEL}|${text}`);
+  /** The same for every provider: a text is read once, whoever read it. */
+  #hash = (text: string) => sha256(`${PROMPT_VERSION}|${text}`);
 
   /** The stored answer for this exact text, or undefined if it was never read. */
   async known(text: string): Promise<PageFacts | null | undefined> {
     const stored = await this.#store.aiResult(this.#hash(text));
     if (!stored) return undefined;
-    return pageFacts.safeParse(stored.facts).data ?? null;
+    return storedFacts.safeParse(stored.facts).data ?? null;
   }
 
   /** Records that this text gives no usable answer, so it is not paid for again. */
   async giveUp(text: string): Promise<void> {
-    await this.#store.saveAiResult(this.#hash(text), this.#env.AI_MODEL, null);
+    await this.#store.saveAiResult(this.#hash(text), 'none', null);
   }
 
+  /**
+   * Asks the providers in order until two have answered, so that a value both found needs no person
+   * to confirm it. The paid provider is only asked when no other could answer.
+   */
   async read(text: string): Promise<void> {
     if ((await this.known(text)) !== undefined) {
       await this.#store.count('aiResultsReused');
       return;
     }
-    if (!this.#client) throw new Error('AI extraction is not configured');
+    if (!this.#providers.length) throw new Error('AI extraction is not configured');
     if (text.length > MAX_TEXT_CHARS) return this.giveUp(text);
-    await this.#store.count('aiCalls');
-    const started = Date.now();
-    const client = this.#client;
-    const response = await this.#store.timings.time('ai', () =>
-      client.beta.messages.parse({
-        model: this.#env.AI_MODEL,
-        max_tokens: 16_000,
-        // If a safety classifier declines the request, the API retries it on another model.
-        betas: ['server-side-fallback-2026-07-01'],
-        fallbacks: 'default',
-        system: SYSTEM,
-        messages: [{ role: 'user', content: text }],
-        output_config: { effort: 'medium', format: betaZodOutputFormat(pageFacts) },
-      }),
-    );
-    this.#log.info(
-      {
-        operation: 'ai',
-        stopReason: response.stop_reason,
-        inputTokens: response.usage.input_tokens,
-        outputTokens: response.usage.output_tokens,
-        durationMs: Date.now() - started,
-      },
-      'ai extraction',
-    );
-    if (response.stop_reason !== 'end_turn' || !response.parsed_output) {
-      throw new Error(`AI returned no usable output (${response.stop_reason})`);
+    const answers: { facts: PageFacts; by: string }[] = [];
+    const retries: number[] = [];
+    let last: ProviderError | undefined;
+    for (const provider of this.#providers) {
+      if (answers.length === 2 || (answers.length && provider.id === 'anthropic')) break;
+      try {
+        answers.push(await this.#ask(provider, text));
+      } catch (err) {
+        if (!(err instanceof ProviderError)) throw err;
+        last = err;
+        if (!['INVALID', 'TOO_LARGE'].includes(err.kind)) retries.push(Date.now() + err.waitMs);
+      }
     }
-    await this.#store.saveAiResult(this.#hash(text), this.#env.AI_MODEL, response.parsed_output);
+    const [first, second] = answers;
+    if (!first) {
+      if (retries.length) throw new AiUnavailable(Math.min(...retries));
+      throw new Error(`AI returned no usable output (${last?.kind})`);
+    }
+    // shortcut: a second provider that is paused right now is not waited for, so the facts stay
+    // unconfirmed and go to a person; queue a second reading if that happens often.
+    await this.#store.saveAiResult(
+      this.#hash(text),
+      answers.map((a) => a.by).join('+'),
+      second ? combine(first.facts, second.facts) : first.facts,
+    );
+  }
+
+  /** One usable answer from one provider, or a ProviderError whose waitMs says when to ask again. */
+  async #ask(provider: Provider, text: string): Promise<{ facts: PageFacts; by: string }> {
+    const { id, models } = provider;
+    const size = sizeOf(SYSTEM, text);
+    if (size > provider.maxTokens) throw new ProviderError('TOO_LARGE', 'text too long');
+    const names = models.map((m) => `${id}/${m}`);
+    const blocks = await this.#store.aiBlocks([id, ...names]);
+    const waits: number[] = [];
+    let last = new ProviderError('BUSY', 'paused');
+    let unusable = false;
+    for (const [i, model] of models.entries()) {
+      const by = names[i]!;
+      const blocked = Math.max(blocks.get(id) ?? 0, blocks.get(by) ?? 0) - Date.now();
+      if (blocked > 0) {
+        waits.push(blocked);
+        continue;
+      }
+      const now = Date.now();
+      const day = todayInIndia(now);
+      const limits = { requests: provider.dailyRequests, tokens: provider.dailyTokens };
+      if (!(await this.#store.reserveAiUse(id, day, size, limits))) {
+        const midnight = Date.parse(`${day}T00:00:00+05:30`) + 24 * HOUR_MS;
+        waits.push(midnight - now);
+        last = new ProviderError('QUOTA', 'daily limit reached');
+        break;
+      }
+      await this.#store.count('aiCalls');
+      let tokens = size;
+      let problem: ProviderError | undefined;
+      try {
+        const answer = await this.#store.timings.time('ai', () =>
+          provider.ask({ model, system: SYSTEM, text }),
+        );
+        tokens = answer.tokens || size;
+        const facts = pageFacts.safeParse(answer.value);
+        if (!facts.success) throw new ProviderError('INVALID', 'the answer breaks the schema');
+        if (!isGrounded(facts.data, text))
+          throw new ProviderError('INVALID', 'nothing in the answer is in the text');
+        await this.#store.aiSucceeded([id, by]);
+        return { facts: facts.data, by };
+      } catch (err) {
+        if (!(err instanceof ProviderError)) throw err;
+        problem = last = err;
+        unusable ||= err.kind === 'INVALID';
+        const target = err.kind === 'AUTH' ? id : by;
+        const pause = pauseMs(
+          err,
+          await this.#store.aiFailed(target, `${err.kind}: ${err.message}`),
+        );
+        if (pause) {
+          await this.#store.blockAi(target, Date.now() + pause);
+          waits.push(pause);
+        }
+        if (err.kind === 'AUTH') break; // The other models use the same key.
+      } finally {
+        if (tokens !== size) await this.#store.correctAiUse(id, day, tokens - size);
+        this.#log[problem ? 'warn' : 'info'](
+          {
+            operation: 'ai',
+            provider: id,
+            model,
+            tokens,
+            errorCode: problem?.kind,
+            durationMs: Date.now() - now,
+          },
+          'ai extraction',
+        );
+      }
+    }
+    // An unusable answer costs the text an attempt, even if another model was only paused.
+    const kind = unusable ? 'INVALID' : last.kind;
+    throw new ProviderError(kind, last.message, waits.length ? Math.min(...waits) : 0);
+  }
+
+  async report() {
+    const { use, problems } = await this.#store.aiReport(todayInIndia(Date.now()));
+    return this.#providers.map(({ id, models, dailyRequests }) => {
+      const today = use.find((u) => u.provider === id);
+      return {
+        id,
+        models,
+        requestsToday: today?.requests ?? 0,
+        tokensToday: today?.tokens ?? 0,
+        dailyRequestLimit: dailyRequests,
+        problems: problems
+          .filter((p) => p.id === id || p.id.startsWith(`${id}/`))
+          .map((p) => ({
+            ...p,
+            blockedUntil:
+              p.blockedUntil > Date.now() ? new Date(p.blockedUntil).toISOString() : null,
+          })),
+      };
+    });
   }
 }

@@ -195,7 +195,7 @@ export const SOURCES: readonly SourceConfig[] = [
 export function isEnabled(source: SourceConfig, env: Env): boolean {
   const flag =
     source.type === 'official' ? env.ENABLE_OFFICIAL_SOURCES : env.ENABLE_SECONDARY_SOURCES;
-  if (!flag) return false;
+  if (!flag || env.DISABLED_SOURCES.includes(source.id)) return false;
   if (source.permission === 'NO_RESTRICTION_FOUND') return true;
   return (
     source.permission === 'REQUIRES_PERMISSION' &&

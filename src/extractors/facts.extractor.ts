@@ -40,12 +40,17 @@ export const FACT_FIELDS = [
   'advertisementNumber',
 ] as const;
 
+const fact = z.object({ field: z.enum(FACT_FIELDS), value: z.string(), quote: z.string() });
 /** What the model may answer. It only points at text; code reads the value out of that text. */
 export const pageFacts = z.object({
   category: z.enum(CATEGORIES).nullable(),
-  facts: z.array(z.object({ field: z.enum(FACT_FIELDS), value: z.string(), quote: z.string() })),
+  facts: z.array(fact),
 });
-export type PageFacts = z.infer<typeof pageFacts>;
+/** What is stored: `confirmed` when two providers independently gave the same value for the field. */
+export const storedFacts = pageFacts.extend({
+  facts: z.array(fact.extend({ confirmed: z.boolean().optional() })),
+});
+export type PageFacts = z.infer<typeof storedFacts>;
 
 /** Readable text of a page, one block per line, with link addresses. */
 export function pageText($page: CheerioAPI, base: string): string {
@@ -70,6 +75,33 @@ const flat = (text: string) => clean(text, Infinity).toLowerCase();
 const wholeNumber = (text: string) =>
   /^\d[\d,]*$/.test(text) ? Number(text.replaceAll(',', '')) : null;
 
+const isStated = ({ value, quote }: { value: string; quote: string }, page: string) =>
+  !!flat(value) && page.includes(flat(quote)) && flat(quote).includes(flat(value));
+
+/** False when the model gave facts and none of them is in the text: it made them up. */
+export function isGrounded(answer: PageFacts, text: string): boolean {
+  const page = flat(text);
+  return !answer.facts.length || answer.facts.some((f) => isStated(f, page));
+}
+
+/** Joins the answers of two providers. Where they differ both stay, and become a conflict. */
+export function combine(first: PageFacts, second: PageFacts): PageFacts {
+  const same = (a: PageFacts['facts'][number], b: PageFacts['facts'][number]) =>
+    a.field === b.field &&
+    (flat(a.value) === flat(b.value) ||
+      (a.field.startsWith('date.') &&
+        parseDate(a.value)?.date != null &&
+        parseDate(a.value)?.date === parseDate(b.value)?.date &&
+        parseDate(a.value)?.endDate === parseDate(b.value)?.endDate));
+  return {
+    category: first.category === second.category ? first.category : null,
+    facts: [
+      ...first.facts.map((f) => ({ ...f, confirmed: second.facts.some((g) => same(f, g)) })),
+      ...second.facts.filter((g) => !first.facts.some((f) => same(f, g))),
+    ],
+  };
+}
+
 /**
  * Adds facts a model pointed out. A fact counts only if its quote is on the page word for word, the
  * value is inside the quote, and the quote says more than the value (so its label can be reviewed).
@@ -81,7 +113,7 @@ export function applyFacts(record: Notification, answer: PageFacts, text: string
   const hadList = new Set(LIST_FIELDS.filter((f) => record[f].length));
   if (answer.category) record.detectedCategory ??= answer.category;
 
-  for (const { field, value: rawValue, quote } of answer.facts) {
+  for (const { field, value: rawValue, quote, confirmed } of answer.facts) {
     const value = clean(rawValue);
     const [q, v] = [flat(quote), flat(rawValue)];
     if (!v || !page.includes(q) || !q.includes(v)) continue;
@@ -95,12 +127,20 @@ export function applyFacts(record: Notification, answer: PageFacts, text: string
     const disagree = (current: string) => addConflict(record, target, [current, quote]);
     const filled = () => {
       addEvidence(record, target, quote);
-      addWarning(
-        record,
-        'AI_EXTRACTED',
-        target,
-        'Found by AI in the quoted text; confirm it against the official notice.',
-      );
+      if (confirmed)
+        addWarning(
+          record,
+          'AI_CONFIRMED',
+          target,
+          'Two AI providers independently found this value in the quoted text.',
+        );
+      else
+        addWarning(
+          record,
+          'AI_EXTRACTED',
+          target,
+          'Found by AI in the quoted text; confirm it against the official notice.',
+        );
     };
 
     if (group === 'date') {

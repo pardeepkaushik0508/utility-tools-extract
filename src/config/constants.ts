@@ -34,6 +34,8 @@ export const DETAIL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /** Repeated signals about one listing cause at most one request in this time. */
 export const SIGNAL_SPACING_MS = 15 * 60 * 1000;
 /** Deadlines this close are checked again once a day. */
+/** An old notice without an open deadline is stored, but not worth requests of its own. */
+export const MAX_NOTICE_AGE_DAYS = 180;
 export const DEADLINE_WINDOW_DAYS = 3;
 
 /** 1 is most urgent. Priority 1 is for close deadlines and 9 for older gaps, whatever the category. */

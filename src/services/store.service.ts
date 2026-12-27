@@ -4,6 +4,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import type { PoolClient } from 'pg';
 import { MAX_STORED_RECORDS, type Category } from '../config/constants.ts';
 import type { Env } from '../config/env.ts';
+import { todayInIndia } from '../extractors/finalize.ts';
 import { sha256 } from '../extractors/record.ts';
 import type { Logger } from '../utils/logger.ts';
 import { Timings } from '../utils/timings.ts';
@@ -27,6 +28,7 @@ export const REASONS = {
   WEBHOOK: 'An authorised webhook announced new information.',
   ADMIN_SYNC: 'An administrator asked for a synchronization.',
   ADMIN_TEST: 'An administrator tested the source.',
+  SCHEDULED_REFRESH: 'The listing had not been looked at for the planned interval.',
 } as const;
 export type Reason = keyof typeof REASONS;
 /** Only these may spend the reserved part of the budget. */
@@ -271,14 +273,22 @@ export class Store {
   async budget() {
     const now = Date.now();
     const maximum = this.#env.MAX_REQUESTS_PER_24_HOURS;
-    const consumed = (await this.#get<{ n: number }>(
-      'SELECT count(*) AS n FROM requests WHERE at > $1',
+    const today = todayInIndia(now);
+    const { consumed, sinceMidnight } = (await this.#get<{
+      consumed: number;
+      sinceMidnight: number;
+    }>(
+      `SELECT count(*) AS consumed, count(*) FILTER (WHERE at >= $2) AS "sinceMidnight"
+       FROM requests WHERE at > $1`,
       now - DAY_MS,
-    ))!.n;
+      Date.parse(`${today}T00:00:00+05:30`),
+    ))!;
     return {
       maximumPer24Hours: maximum,
       consumed,
       remaining: Math.max(0, maximum - consumed),
+      // Any 24 hours hold at most `maximum` requests, so a calendar day in India never holds more.
+      indiaDay: { date: today, consumed: sinceMidnight, maximum },
       reservedForUrgent: this.#env.RESERVED_REQUESTS,
       nextRequestAt: await this.#freeAt(false, now),
       nextUrgentRequestAt: await this.#freeAt(true, now),
@@ -531,7 +541,7 @@ export class Store {
    * Takes the most urgent job that may run now and hides it for `leaseMs`. If this process dies,
    * the job becomes visible again by itself.
    */
-  claim(leaseMs: number, aiReady: boolean): Promise<Job | undefined> {
+  claim(leaseMs: number, aiReady: boolean, mayFetch = true): Promise<Job | undefined> {
     return this.#exclusive(async () => {
       const now = Date.now();
       return this.#get<Job>(
@@ -543,8 +553,8 @@ export class Store {
          SELECT ${JOB} FROM next`,
         now,
         aiReady,
-        (await this.#freeAt(false, now)) <= now,
-        (await this.#freeAt(true, now)) <= now,
+        mayFetch && (await this.#freeAt(false, now)) <= now,
+        mayFetch && (await this.#freeAt(true, now)) <= now,
         URGENT_REASONS,
         now + leaseMs,
       );
@@ -748,6 +758,80 @@ export class Store {
       facts === null ? null : JSON.stringify(facts),
       Date.now(),
     );
+  }
+
+  /** When each provider or provider/model may be asked again; absent means now. */
+  async aiBlocks(ids: string[]): Promise<Map<string, number>> {
+    const rows = await this.#all<{ id: string; until: number }>(
+      'SELECT id, blocked_until AS until FROM ai_providers WHERE id = ANY($1) AND blocked_until > $2',
+      ids,
+      Date.now(),
+    );
+    return new Map(rows.map((r) => [r.id, r.until]));
+  }
+
+  /** Counts a call before it is made. False when the provider's limit for the day is used up. */
+  async reserveAiUse(
+    provider: string,
+    day: string,
+    tokens: number,
+    limits: { requests: number; tokens: number },
+  ): Promise<boolean> {
+    const added = await this.#run(
+      `INSERT INTO ai_use (day, provider, requests, tokens) VALUES ($1, $2, 1, $3::bigint)
+       ON CONFLICT (day, provider) DO UPDATE
+         SET requests = ai_use.requests + 1, tokens = ai_use.tokens + excluded.tokens
+         WHERE ai_use.requests < $4 AND ($5::bigint = 0 OR ai_use.tokens + excluded.tokens <= $5)`,
+      day,
+      provider,
+      tokens,
+      limits.requests,
+      limits.tokens,
+    );
+    return added === 1;
+  }
+
+  /** Replaces the estimate made by `reserveAiUse`. */
+  async correctAiUse(provider: string, day: string, difference: number): Promise<void> {
+    await this.#run(
+      'UPDATE ai_use SET tokens = greatest(0, tokens + $3) WHERE day = $1 AND provider = $2',
+      day,
+      provider,
+      difference,
+    );
+  }
+
+  /** Returns how many times in a row it has now failed. */
+  async aiFailed(id: string, error: string): Promise<number> {
+    return (await this.#get<{ failures: number }>(
+      `INSERT INTO ai_providers (id, failures, last_error) VALUES ($1, 1, $2)
+       ON CONFLICT (id) DO UPDATE
+         SET failures = ai_providers.failures + 1, last_error = excluded.last_error
+       RETURNING failures`,
+      id,
+      error,
+    ))!.failures;
+  }
+
+  async blockAi(id: string, until: number): Promise<void> {
+    await this.#run('UPDATE ai_providers SET blocked_until = $2 WHERE id = $1', id, until);
+  }
+
+  async aiSucceeded(ids: string[]): Promise<void> {
+    await this.#run('DELETE FROM ai_providers WHERE id = ANY($1)', ids);
+  }
+
+  async aiReport(day: string) {
+    return {
+      use: await this.#all<{ provider: string; requests: number; tokens: number }>(
+        'SELECT provider, requests, tokens FROM ai_use WHERE day = $1',
+        day,
+      ),
+      problems: await this.#all<{ id: string; blockedUntil: number; lastError: string }>(
+        `SELECT id, blocked_until AS "blockedUntil", last_error AS "lastError"
+         FROM ai_providers ORDER BY id`,
+      ),
+    };
   }
 
   async count(name: string, by = 1): Promise<void> {

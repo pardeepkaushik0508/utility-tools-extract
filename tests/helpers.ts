@@ -57,7 +57,7 @@ export function openDatabase(url: string): Database {
 }
 
 /** The whole service with real HTTP routing, over mocked sources. Unmocked requests fail. */
-export function setup(overrides: Record<string, string> = {}, ai?: Anthropic) {
+export function setup(overrides: Record<string, string> = {}, ai?: Anthropic, aiAgent?: MockAgent) {
   const key = newKey();
   const env = loadEnv({
     NODE_ENV: 'test',
@@ -68,6 +68,9 @@ export function setup(overrides: Record<string, string> = {}, ai?: Anthropic) {
     RATE_LIMIT_MAX_REQUESTS: '1000',
     ENABLE_OFFICIAL_SOURCES: 'true',
     PERMISSION_CONFIRMED_SOURCES: 'upsc',
+    DISABLED_SOURCES: 'gssc',
+    AUTO_REFRESH: 'false',
+    OPERATING_HOURS: '0-24',
     ...overrides,
   });
   const agent = new MockAgent();
@@ -78,7 +81,16 @@ export function setup(overrides: Record<string, string> = {}, ai?: Anthropic) {
   const log = createLogger(env, sink);
   const store = new Store(env, silent, openDatabase(env.DATABASE_URL));
   const http = new HttpService(env, new AbortController().signal, store, agent);
-  const service = new ExtractionService(env, http, store, new AiService(env, store, log, ai), log);
+  const service = new ExtractionService(
+    env,
+    http,
+    store,
+    new AiService(env, store, log, new AbortController().signal, {
+      client: ai,
+      dispatcher: aiAgent,
+    }),
+    log,
+  );
   /** Not started: tests run queued work explicitly with `drain`. */
   const drain = async () => {
     let jobs = 0;

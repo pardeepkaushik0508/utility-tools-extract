@@ -33,6 +33,34 @@ function isDeliveryUrl(value: string): boolean {
   );
 }
 
+export const AI_PROVIDER_IDS = ['groq', 'gemini', 'openrouter', 'anthropic'] as const;
+const list = (v: string) => [
+  ...new Set(
+    v
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  ),
+];
+const idList = <T extends string>(known: readonly T[], fallback: string) =>
+  z
+    .string()
+    .default(fallback)
+    .transform(list)
+    .pipe(z.array(z.enum(known)));
+const providerKey = z.string().min(20).max(300).optional();
+const models = (fallback: string) =>
+  z
+    .string()
+    .default(fallback)
+    .transform(list)
+    .pipe(
+      z
+        .array(z.string().regex(/^[\w./:-]{1,100}$/))
+        .min(1)
+        .max(5),
+    );
+
 const confirmableIds = SOURCES.filter((s) => s.permission === 'REQUIRES_PERMISSION').map(
   (s) => s.id,
 );
@@ -79,11 +107,25 @@ const schema = z
     DELIVERY_SIGNING_SECRET: apiKey.optional(),
     DELIVERY_MAX_ATTEMPTS: int(10, 1, 50),
     AI_EXTRACTION: bool(true),
+    // Every provider is optional. Those with a key are asked in this order.
+    AI_PROVIDER_ORDER: idList(AI_PROVIDER_IDS, 'groq,gemini,openrouter,anthropic').refine(
+      (ids) => ids.length > 0,
+      'must name a provider',
+    ),
+    GROQ_API_KEY: providerKey,
+    GROQ_MODELS: models('openai/gpt-oss-120b,openai/gpt-oss-20b'),
+    GEMINI_API_KEY: providerKey,
+    GEMINI_MODELS: models('gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.8-flash'),
+    OPENROUTER_API_KEY: providerKey,
+    OPENROUTER_MODELS: models(
+      'z-ai/glm-5.3:free,nvidia/nemotron-3.5-super-vl:free,google/gemma-4-31b-it:free',
+    ),
+    ANTHROPIC_API_KEY: providerKey,
+    ANTHROPIC_DAILY_REQUESTS: int(50, 1, 10000),
     AI_MODEL: z
       .string()
       .regex(/^claude-[a-z0-9-]{1,60}$/)
-      .default('claude-opus-5-6'),
-    ANTHROPIC_API_KEY: z.string().min(20).max(300).optional(),
+      .default('claude-haiku-5-5'),
     MAX_RECORDS_PER_REQUEST: int(100, 1, 100),
     MAX_REDIRECTS: int(3, 0, 5),
     MAX_RETRIES: int(1, 0, 3),
@@ -92,6 +134,21 @@ const schema = z
     AUTH_FAILURE_MAX: int(10, 1, 1000),
     ENABLE_OFFICIAL_SOURCES: bool(false),
     ENABLE_SECONDARY_SOURCES: bool(false),
+    // Looks at every listing of the enabled sources by itself, in case a signal never comes.
+    AUTO_REFRESH: bool(true),
+    REFRESH_INTERVAL_HOURS: int(6, 1, 168),
+    // Hours in India during which queued work may contact sources, such as 4-23; 0-24 is always.
+    OPERATING_HOURS: z
+      .string()
+      .regex(/^\d{1,2}-\d{1,2}$/, 'must look like 4-23')
+      .default('4-23')
+      .transform((v) => v.split('-').map(Number) as [number, number])
+      .refine(([from, to]) => from < to && to <= 24, 'must be two hours in order, up to 24'),
+    // Switches single sources off, whatever their permission.
+    DISABLED_SOURCES: idList(
+      SOURCES.map((s) => s.id),
+      '',
+    ),
     PERMISSION_CONFIRMED_SOURCES: z
       .string()
       .default('')

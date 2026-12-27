@@ -1,7 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import type { PoolClient } from 'pg';
 import { MAX_STORED_RECORDS, type Category } from '../config/constants.ts';
 import type { Env } from '../config/env.ts';
 import { todayInIndia } from '../extractors/finalize.ts';
@@ -10,7 +9,7 @@ import type { Logger } from '../utils/logger.ts';
 import { Timings } from '../utils/timings.ts';
 import type { Notification } from '../validators/notification.schema.ts';
 import { isComplete, lastDeadline, type CoverageRow } from './coverage.ts';
-import { createPool, storageError, type Database } from './database.ts';
+import { createPool, storageError, type Client, type Database } from './database.ts';
 import type { Known } from './deduplication.service.ts';
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
@@ -118,7 +117,7 @@ const JOB = `key, kind, source_id AS "sourceId", category, record_id AS "recordI
   enqueued_at AS "enqueuedAt", not_before AS "notBefore", attempts`;
 
 /**
- * Everything that must survive a restart, in PostgreSQL. All processes using the database share one
+ * Everything that must survive a restart, in PostgreSQL or one SQLite file (see sqlite.ts). All processes using the database share one
  * request budget: a request may only be sent after `reserve` has recorded it.
  */
 export class Store {
@@ -126,7 +125,7 @@ export class Store {
   readonly #db: Database;
   readonly #env: StoreEnv;
   /** The transaction the current call runs in, if any. */
-  readonly #tx = new AsyncLocalStorage<PoolClient>();
+  readonly #tx = new AsyncLocalStorage<Client>();
 
   constructor(env: StoreEnv, log: Pick<Logger, 'error'>, db?: Database) {
     this.#env = env;
@@ -198,7 +197,7 @@ export class Store {
     await this.#run("DELETE FROM deliveries WHERE status <> 'PENDING' AND finished_at < $1", old);
     await this.#exclusive(async () => {
       await this.#run(
-        'DELETE FROM records WHERE id IN (SELECT id FROM records ORDER BY seen_at DESC, id OFFSET $1)',
+        'DELETE FROM records WHERE id IN (SELECT id FROM records ORDER BY seen_at DESC, id LIMIT 1000000 OFFSET $1)',
         MAX_STORED_RECORDS,
       );
       await this.#run(
@@ -349,7 +348,7 @@ export class Store {
         page.lastModified,
       );
       await this.#run(
-        'DELETE FROM pages WHERE key IN (SELECT key FROM pages ORDER BY fetched_at DESC OFFSET $1)',
+        'DELETE FROM pages WHERE key IN (SELECT key FROM pages ORDER BY fetched_at DESC LIMIT 1000000 OFFSET $1)',
         this.#env.CACHE_MAX_ENTRIES,
       );
     });
@@ -443,7 +442,7 @@ export class Store {
            fingerprint, listing_fingerprint, record, changed_at, seen_at)
          SELECT *, $13::bigint FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
            $6::boolean[], $7::boolean[], $8::text[], $9::text[], $10::text[], $11::json[], $12::bigint[])
-         ON CONFLICT (id) DO UPDATE SET status = excluded.status, level = excluded.level,
+         WHERE true ON CONFLICT (id) DO UPDATE SET status = excluded.status, level = excluded.level,
            complete = excluded.complete, ai = excluded.ai, deadline = excluded.deadline,
            fingerprint = excluded.fingerprint, listing_fingerprint = excluded.listing_fingerprint,
            record = excluded.record, changed_at = excluded.changed_at, seen_at = excluded.seen_at`,
@@ -472,8 +471,8 @@ export class Store {
       );
       await this.#run(
         `INSERT INTO deliveries (id, record_id, fingerprint, status, created_at, next_attempt_at)
-         SELECT id, record_id, fingerprint, 'PENDING', $4::bigint, $4::bigint
-         FROM unnest($1::uuid[], $2::text[], $3::text[]) AS n (id, record_id, fingerprint)`,
+         SELECT *, 'PENDING', $4::bigint, $4::bigint
+         FROM unnest($1::uuid[], $2::text[], $3::text[])`,
         changed.map(() => randomUUID()),
         changedIds,
         changed.map((r) => r.fingerprint),
@@ -510,15 +509,18 @@ export class Store {
     const now = Date.now();
     const list = [...unique.values()];
     return this.#exclusive(async () => {
-      const rows = await this.#all<{ added: boolean }>(
+      const { n: queued } = (await this.#get<{ n: number }>(
+        'SELECT count(*) AS n FROM jobs WHERE key = ANY($1)',
+        [...unique.keys()],
+      ))!;
+      await this.#run(
         `INSERT INTO jobs
            (key, kind, source_id, category, record_id, reason, priority, not_before, enqueued_at)
          SELECT *, $9::bigint FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
            $6::text[], $7::integer[], $8::bigint[])
-         ON CONFLICT (key) DO UPDATE SET
+         WHERE true ON CONFLICT (key) DO UPDATE SET
            reason = CASE WHEN jobs.priority > excluded.priority THEN excluded.reason ELSE jobs.reason END,
-           priority = least(jobs.priority, excluded.priority)
-         RETURNING xmax = 0 AS added`,
+           priority = CASE WHEN jobs.priority > excluded.priority THEN excluded.priority ELSE jobs.priority END`,
         [...unique.keys()],
         list.map((j) => j.kind),
         list.map((j) => j.sourceId),
@@ -529,7 +531,7 @@ export class Store {
         list.map((j) => j.notBefore ?? now),
         now,
       );
-      const added = rows.filter((r) => r.added).length;
+      const added = list.length - queued;
       const listings = list.filter((j) => j.kind === 'LISTING').length;
       // Only listing jobs are requested by callers, and they never share a call with other kinds.
       if (listings > added) await this.count('duplicateRequestsPrevented', listings - added);
@@ -545,22 +547,20 @@ export class Store {
   claim(leaseMs: number, aiReady: boolean, mayFetch = true): Promise<Job | undefined> {
     return this.#exclusive(async () => {
       const now = Date.now();
-      return this.#get<Job>(
-        `WITH next AS (
-           SELECT * FROM jobs WHERE not_before <= $1::bigint AND (
-             (kind = 'AI' AND $2) OR (kind <> 'AI' AND ($3 OR ($4 AND reason = ANY($5)))))
-           ORDER BY priority::bigint * ${AGING_MS} + enqueued_at, key COLLATE "C" LIMIT 1),
-         hidden AS (UPDATE jobs SET attempts = attempts + 1,
-           not_before = least($1 + $6::bigint * (4 ^ least(attempts, 9))::bigint, $1 + ${DAY_MS})
-           WHERE key IN (SELECT key FROM next))
-         SELECT ${JOB} FROM next`,
+      const job = await this.#get<Job>(
+        `SELECT ${JOB} FROM jobs WHERE not_before <= $1 AND (
+           (kind = 'AI' AND $2) OR (kind <> 'AI' AND ($3 OR ($4 AND reason = ANY($5)))))
+         ORDER BY priority::bigint * ${AGING_MS} + enqueued_at, key COLLATE "C" LIMIT 1`,
         now,
         aiReady,
         mayFetch && (await this.#freeAt(false, now)) <= now,
         mayFetch && (await this.#freeAt(true, now)) <= now,
         URGENT_REASONS,
-        leaseMs,
       );
+      if (!job) return undefined;
+      const hiddenFor = Math.min(leaseMs * 4 ** Math.min(job.attempts, 9), DAY_MS);
+      await this.reschedule(job.key, now + hiddenFor, job.attempts + 1);
+      return job;
     });
   }
 
@@ -593,18 +593,25 @@ export class Store {
 
   /** Takes the next version to send. Counted as an attempt now, so a crash cannot repeat it forever. */
   async claimDelivery(leaseMs: number): Promise<Delivery | undefined> {
-    const now = Date.now();
-    return this.#get<Delivery>(
-      `WITH taken AS (
-         UPDATE deliveries SET attempts = attempts + 1, next_attempt_at = $2 WHERE id = (
-           SELECT id FROM deliveries WHERE status = 'PENDING' AND next_attempt_at <= $1
-           ORDER BY next_attempt_at, created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
-         RETURNING id, record_id, attempts)
-       SELECT t.id, t.attempts, r.changed_at AS revision, r.record
-       FROM taken t JOIN records r ON r.id = t.record_id`,
-      now,
-      now + leaseMs,
-    );
+    return this.#exclusive(async () => {
+      const now = Date.now();
+      const next = await this.#get<Delivery>(
+        `SELECT d.id, d.attempts + 1 AS attempts, r.changed_at AS revision, r.record
+         FROM deliveries d JOIN records r ON r.id = d.record_id
+         WHERE d.status = 'PENDING' AND d.next_attempt_at <= $1
+         ORDER BY d.next_attempt_at, d.created_at, d.id LIMIT 1`,
+        now,
+      );
+      if (next) {
+        await this.#run(
+          'UPDATE deliveries SET attempts = $1, next_attempt_at = $2 WHERE id = $3',
+          next.attempts,
+          now + leaseMs,
+          next.id,
+        );
+      }
+      return next;
+    });
   }
 
   async finishDelivery(id: string, status: DeliveryStatus, detail: string): Promise<void> {
@@ -642,12 +649,13 @@ export class Store {
       this.#run(
         `UPDATE deliveries SET status = 'PENDING', attempts = 0, next_attempt_at = $1, finished_at = NULL
          WHERE id IN (
-           SELECT DISTINCT ON (d.record_id) d.id FROM deliveries d
+           SELECT d.id FROM deliveries d
            JOIN records r ON r.id = d.record_id AND r.fingerprint = d.fingerprint
            WHERE d.status IN ('DEAD', 'REJECTED') AND NOT EXISTS (
-             SELECT 1 FROM deliveries n WHERE n.record_id = d.record_id AND n.created_at >= d.created_at
-               AND n.status IN ('PENDING', 'DELIVERED'))
-           ORDER BY d.record_id, d.created_at DESC)`,
+             SELECT 1 FROM deliveries n WHERE n.record_id = d.record_id AND (
+               (n.status IN ('PENDING', 'DELIVERED') AND n.created_at >= d.created_at) OR
+               (n.status IN ('DEAD', 'REJECTED') AND n.fingerprint = d.fingerprint
+                 AND (n.created_at, n.id) > (d.created_at, d.id)))))`,
         Date.now(),
       ),
     );
@@ -723,7 +731,7 @@ export class Store {
     await this.#run(
       `INSERT INTO sources (id, config, enabled, updated_at)
        SELECT *, $4::bigint FROM unnest($1::text[], $2::json[], $3::boolean[])
-       ON CONFLICT (id) DO UPDATE SET config = excluded.config, enabled = excluded.enabled,
+       WHERE true ON CONFLICT (id) DO UPDATE SET config = excluded.config, enabled = excluded.enabled,
          updated_at = excluded.updated_at`,
       sources.map((s) => s.id),
       sources.map((s) => JSON.stringify(s.config)),
@@ -797,7 +805,7 @@ export class Store {
   /** Replaces the estimate made by `reserveAiUse`. */
   async correctAiUse(provider: string, day: string, difference: number): Promise<void> {
     await this.#run(
-      'UPDATE ai_use SET tokens = greatest(0, tokens + $3) WHERE day = $1 AND provider = $2',
+      'UPDATE ai_use SET tokens = CASE WHEN tokens + $3 > 0 THEN tokens + $3 ELSE 0 END WHERE day = $1 AND provider = $2',
       day,
       provider,
       difference,

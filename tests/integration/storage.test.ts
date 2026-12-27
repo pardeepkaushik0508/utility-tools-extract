@@ -93,7 +93,7 @@ describe('records and their deliveries', () => {
     await db.query('UPDATE deliveries SET created_at = 0');
     await t.store.prune();
     const { rows } = await db.query('SELECT count(*) AS n FROM requests');
-    expect(rows[0].n).toBe(1);
+    expect(rows).toEqual([{ n: 1 }]);
     expect(await t.store.deliveryReport()).toMatchObject({ pending });
     await db.end();
   });

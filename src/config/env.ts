@@ -94,7 +94,10 @@ const schema = z
     DUPLICATE_PREVENTION: alwaysOn,
     DATABASE_URL: z
       .string()
-      .regex(/^postgres(?:ql)?:\/\/\S+$/, 'must be a postgresql:// address')
+      .regex(
+        /^(?:postgres(?:ql)?:\/\/\S+|sqlite:(?:\/|[A-Za-z]:[\\/]).+)$/,
+        'must be a postgresql:// address, or sqlite: and the full path of a file on a persistent disk',
+      )
       .max(1000),
     PDF_EXTRACTION: bool(true),
     MAX_PDF_BYTES: int(10485760, 1024, 26214400),

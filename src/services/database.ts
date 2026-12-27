@@ -2,13 +2,29 @@ import { readdir, readFile } from 'node:fs/promises';
 import pg from 'pg';
 import { AppError } from '../utils/errors.ts';
 import type { Logger } from '../utils/logger.ts';
+import { openSqlite, SQLITE_PREFIX } from './sqlite.ts';
 
-export type Database = Pick<pg.Pool, 'query' | 'connect' | 'end'>;
+export interface Result {
+  rows: unknown[];
+  rowCount: number | null;
+}
+interface Queryable {
+  query(sql: string, args?: unknown[]): Promise<Result>;
+}
+export interface Client extends Queryable {
+  /** `true` closes the connection, which rolls back an open transaction. */
+  release(destroy?: boolean): void;
+}
+export interface Database extends Queryable {
+  connect(): Promise<Client>;
+  end(): Promise<void>;
+}
 
 const INT8 = 20;
 const MIGRATIONS = new URL('../../migrations/', import.meta.url);
 
-export function createPool(url: string, log: Pick<Logger, 'error'>): pg.Pool {
+export function createPool(url: string, log: Pick<Logger, 'error'>): Database {
+  if (url.startsWith(SQLITE_PREFIX)) return openSqlite(url);
   const pool = new pg.Pool({
     connectionString: url,
     max: 5,
@@ -44,8 +60,8 @@ export async function migrate(db: Database): Promise<string[]> {
     await client.query(
       'CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())',
     );
-    const done = await client.query<{ name: string }>('SELECT name FROM schema_migrations');
-    const applied = new Set(done.rows.map((r) => r.name));
+    const done = await client.query('SELECT name FROM schema_migrations');
+    const applied = new Set(done.rows.map((r) => (r as { name: string }).name));
     const missing = files.filter((f) => !applied.has(f));
     for (const file of missing) {
       await client.query(await readFile(new URL(file, MIGRATIONS), 'utf8'));

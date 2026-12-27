@@ -7,6 +7,7 @@ import { DeliveryService } from './services/delivery.service.ts';
 import { ExtractionService } from './services/extraction.service.ts';
 import { HttpService } from './services/http.service.ts';
 import { Scheduler } from './services/scheduler.service.ts';
+import { assertPersistent } from './services/sqlite.ts';
 import { DAY_MS, Store } from './services/store.service.ts';
 import { createLogger } from './utils/logger.ts';
 
@@ -20,6 +21,7 @@ try {
 
 const log = createLogger(env);
 const shutdown = new AbortController();
+assertPersistent(env.DATABASE_URL);
 const pool = createPool(env.DATABASE_URL, log);
 const store = new Store(env, log, pool);
 // Without the database there is no budget, so the service does not start; the platform tries again.

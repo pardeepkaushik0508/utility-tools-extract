@@ -24,14 +24,17 @@ export const UPSC = 'https://www.upsc.gov.in';
 export const HTML = { headers: { 'content-type': 'text/html; charset=utf-8' } };
 
 const silent = { error: () => {} };
-/** The address of a schema of its own in the test database. */
+/** The address of a schema of its own in the test database, or of a new SQLite file. */
 export function newDatabase(): string {
-  const url = new URL(inject('databaseUrl'));
+  const base = inject('databaseUrl');
+  if (base.startsWith('sqlite:')) return `${base}/${randomBytes(8).toString('hex')}.db`;
+  const url = new URL(base);
   url.searchParams.set('options', `-csearch_path=t_${randomBytes(8).toString('hex')}`);
   return url.href;
 }
 /** Its schema exists, without any tables. */
-export async function emptyDatabase(url: string): Promise<pg.Pool> {
+export async function emptyDatabase(url: string): Promise<Database> {
+  if (url.startsWith('sqlite:')) return createPool(url, silent);
   const schema = /search_path=(\w+)/.exec(decodeURIComponent(url))![1]!;
   const admin = new pg.Client(inject('databaseUrl'));
   await admin.connect();
@@ -39,21 +42,20 @@ export async function emptyDatabase(url: string): Promise<pg.Pool> {
   await admin.end();
   return createPool(url, silent);
 }
-async function prepare(url: string): Promise<pg.Pool> {
+async function prepare(url: string): Promise<Database> {
   const pool = await emptyDatabase(url);
   await migrate(pool);
   return pool;
 }
 /** Migrates before the first query, so that tests can create a service without waiting for it. */
 export function openDatabase(url: string): Database {
-  let ready: Promise<pg.Pool> | undefined;
+  let ready: Promise<Database> | undefined;
   const pool = () => (ready ??= prepare(url));
   return {
-    query: async (...args: unknown[]) =>
-      (await pool()).query(...(args as Parameters<pg.Pool['query']>)),
+    query: async (sql, args) => (await pool()).query(sql, args),
     connect: async () => (await pool()).connect(),
     end: async () => (await pool()).end(),
-  } as unknown as Database;
+  };
 }
 
 /** The whole service with real HTTP routing, over mocked sources. Unmocked requests fail. */

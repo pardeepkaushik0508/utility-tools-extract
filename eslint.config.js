@@ -31,7 +31,14 @@ export default tseslint.config(
     files: ['integrations/**'],
     languageOptions: {
       sourceType: 'commonjs',
-      globals: { Buffer: 'readonly', URL: 'readonly', console: 'readonly', fetch: 'readonly' },
+      globals: {
+        Buffer: 'readonly',
+        URL: 'readonly',
+        console: 'readonly',
+        fetch: 'readonly',
+        process: 'readonly',
+        AbortSignal: 'readonly',
+      },
     },
     rules: { 'no-unused-vars': ['error', { argsIgnorePattern: '^_' }] },
   },

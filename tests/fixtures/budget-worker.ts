@@ -1,4 +1,4 @@
-// One of several processes competing for the same budget: node budget-worker.ts <database url>
+// One of several processes competing for the same budget: node budget-worker.ts <database url> <source id>
 import { Store } from '../../src/services/store.service.ts';
 
 const store = new Store(
@@ -15,7 +15,7 @@ const store = new Store(
 let granted = 0;
 for (;;) {
   const r = await store.reserve(
-    'upsc',
+    process.argv[3]!,
     '/x/',
     'INITIAL',
     { reason: 'FIRST_FETCH', key: 'x', since: Infinity },

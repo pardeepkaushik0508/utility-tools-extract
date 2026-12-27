@@ -55,7 +55,7 @@ describe('request budget', () => {
       code: 'REQUEST_BUDGET_EXHAUSTED',
     });
     expect(received).toBe(40);
-    expect(await t.store.budget()).toMatchObject({ consumed: 40, remaining: 0 });
+    expect(await t.service.budget()).toMatchObject({ used: 40, remaining: 0 });
   });
 
   it('keeps the last two requests for urgent work', async () => {
@@ -76,6 +76,7 @@ describe('request budget', () => {
     await t.post('/api/v1/extract', extract);
     const { requestBudget, recentRequests } = await stats(t);
     expect(requestBudget.consumed).toBe(3);
+    expect(requestBudget.sources.upsc).toMatchObject({ used: 3, remaining: 37 });
     expect(recentRequests.map((r: any) => [r.kind, r.outcome])).toEqual([
       ['RETRY', 'HTTP 500'],
       ['REDIRECT', 'HTTP 500'],
@@ -109,21 +110,24 @@ describe('request budget', () => {
     at(evening + DAY_MS);
     expect((await reserve()).state).toBe('GRANTED');
     // Only one slot had aged out.
-    expect((await second.store.budget()).consumed).toBe(40);
+    expect((await second.service.budget()).used).toBe(40);
   });
 
   it('is not exceeded by several processes at once', async () => {
     const { DATABASE_URL, start } = shared();
-    const { store } = start();
+    const { store, service } = start();
     await store.ping(); // Migrated before the workers start.
     const script = join(import.meta.dirname, '../fixtures/budget-worker.ts');
     const run = promisify(execFile);
     const workers = await Promise.all(
-      [1, 2, 3, 4].map(() => run(process.execPath, [script, DATABASE_URL])),
+      ['upsc', 'gssc', 'upsc', 'gssc'].map((id) =>
+        run(process.execPath, [script, DATABASE_URL, id]),
+      ),
     );
     const granted = workers.map((w) => Number(w.stdout));
-    expect(granted.reduce((a, b) => a + b)).toBe(40);
-    expect((await store.budget()).consumed).toBe(40);
+    expect([granted[0]! + granted[2]!, granted[1]! + granted[3]!]).toEqual([40, 40]);
+    const { used, sources } = await service.budget();
+    expect([used, sources.upsc!.used, sources.gssc!.used]).toEqual([80, 40, 40]);
   }, 30_000);
 
   it('allows one request at a time and frees the slot of a crashed worker', async () => {
@@ -166,6 +170,109 @@ describe('request budget', () => {
   });
 });
 
+describe('independent budgets', () => {
+  const SARKARI = 'https://www.sarkariresult.com';
+  const NOON = Date.parse('2098-12-25T12:00:00+05:30');
+  const both = {
+    ENABLE_SECONDARY_SOURCES: 'true',
+    DISABLED_SOURCES: '',
+    PERMISSION_CONFIRMED_SOURCES: 'sarkariresult-com',
+    AI_EXTRACTION: 'false',
+  };
+  const signal = (t: ReturnType<typeof setup>, sourceId: string) =>
+    t.post('/api/v1/signals', { type: 'WEBHOOK', sourceId, categories: ['results'] });
+  const spend = async (
+    t: ReturnType<typeof setup>,
+    n: number,
+    reason: 'WEBHOOK' | 'ADMIN_SYNC',
+  ) => {
+    for (let i = 0; i < n; i++) {
+      const intent = { reason, key: 'x', since: Infinity };
+      const r = await t.store.reserve('gssc', '/', 'INITIAL', intent, 0);
+      if (r.state !== 'GRANTED') return r.state;
+      await t.store.finish(r.id, 'HTTP 200');
+    }
+    return 'OK';
+  };
+
+  it('fetches the SarkariResult.com homepage while Goa SSC has used its 38, also after a restart', async () => {
+    const { start } = shared();
+    at(NOON);
+    const first = start(both);
+    expect(await spend(first, 38, 'WEBHOOK')).toBe('OK');
+    await first.stop();
+
+    at(NOON + HOUR);
+    const t = start(both);
+    expect((await t.service.budget()).sources).toMatchObject({
+      gssc: { used: 38, remaining: 2, reserved: 2, available: 0, eligible: false },
+      'sarkariresult-com': { used: 0, remaining: 40, reserved: 2, available: 38, eligible: true },
+    });
+    // Queued first, so it would be served first.
+    await signal(t, 'gssc');
+    await signal(t, 'sarkariresult-com');
+    t.mock('/', 200, fixture('sarkariresult-home.html'), HTML, SARKARI);
+    expect(await t.service.runNextJob()).toBe(true);
+    const [request, ...older] = await t.store.recentRequests();
+    expect(request).toMatchObject({
+      sourceId: 'sarkariresult-com',
+      path: '/',
+      pageType: 'HOMEPAGE',
+      outcome: 'HTTP 200',
+    });
+    expect(older).toHaveLength(38);
+
+    const { requestBudget } = await stats(t);
+    expect(requestBudget).toMatchObject({ maximumPer24Hours: 80, consumed: 39, remaining: 41 });
+    expect(requestBudget.sources).toMatchObject({
+      gssc: {
+        used: 38,
+        nextAvailableAt: new Date(NOON + DAY_MS).toISOString(),
+        nextUrgentAt: null,
+      },
+      'sarkariresult-com': { used: 1, nextAvailableAt: null },
+      // Not authorised: a budget of its own does not make it eligible.
+      upsc: { enabled: false, used: 0, eligible: false },
+    });
+    expect((await t.store.jobs()).some((j) => j.key === 'LISTING|gssc|results')).toBe(true);
+
+    // The two reserved requests of Goa SSC are still there, and no more than those.
+    expect(await spend(t, 1, 'WEBHOOK')).toBe('EXHAUSTED');
+    expect(await spend(t, 3, 'ADMIN_SYNC')).toBe('EXHAUSTED');
+    expect((await t.service.budget()).sources.gssc).toMatchObject({ used: 40, remaining: 0 });
+  });
+
+  it.each([
+    [429, 'RATE_LIMITED'],
+    [403, 'ACCESS_DENIED'],
+  ])('HTTP %i from one source pauses that source only', async (status, expected) => {
+    at(NOON);
+    const t = setup(both);
+    cleanups.push(() => t.store.close());
+    const headers = { 'retry-after': '7200' };
+    t.mock('/recruitment/candidates/results/', status, '', { headers }, 'https://gssc.goa.gov.in');
+    t.mock('/', 200, fixture('sarkariresult-home.html'), HTML, SARKARI);
+    await signal(t, 'gssc');
+    await signal(t, 'sarkariresult-com');
+    await t.service.runNextJob();
+    await t.service.runNextJob();
+    const { sources, nextAvailableAt } = await t.service.budget();
+    expect(sources.gssc).toMatchObject({
+      status: expected,
+      used: 1,
+      eligible: false,
+      nextAvailableAt: status === 429 ? new Date(NOON + 2 * HOUR).toISOString() : null,
+    });
+    expect(sources['sarkariresult-com']).toMatchObject({
+      status: 'ACTIVE',
+      consecutiveFailures: 0,
+      used: 1,
+      eligible: true,
+    });
+    expect(nextAvailableAt).toBeNull();
+  });
+});
+
 describe('saved content', () => {
   it('serves a restarted service without contacting the source', async () => {
     const { start } = shared();
@@ -191,7 +298,7 @@ describe('saved content', () => {
     await expect(b.http.fetchPage(upsc, UPSC + EXAMS, undefined, intent)).rejects.toMatchObject({
       code: 'ALREADY_SAVED',
     });
-    expect((await b.store.budget()).consumed).toBe(1);
+    expect((await b.service.budget()).used).toBe(1);
     expect(await b.store.counter('duplicateRequestsPrevented')).toBe(1);
   });
 
@@ -266,7 +373,7 @@ describe('source protection', () => {
   it('contacts no source, UPSC included, until its permission is confirmed', async () => {
     const t = setup({ PERMISSION_CONFIRMED_SOURCES: '' });
     expect(body(await t.post('/api/v1/sync')).error.code).toBe('NO_ACTIVE_SOURCES');
-    expect((await t.store.budget()).consumed).toBe(0);
+    expect((await t.service.budget()).used).toBe(0);
   });
 
   it('refuses signals for sources that are not approved', async () => {
@@ -353,7 +460,7 @@ describe('queue', () => {
       }),
     );
     expect(again.meta.cached).toBe(true);
-    expect((await second.store.budget()).consumed).toBe(1 + pending);
+    expect((await second.service.budget()).used).toBe(1 + pending);
   });
 
   it('retries a failing page with growing pauses and keeps the job', async () => {
@@ -393,7 +500,7 @@ describe('queue', () => {
     await t.drain();
     await signal();
     expect(await t.drain()).toBe(0); // Spaced: eligible 15 minutes after the last fetch.
-    expect((await t.store.budget()).consumed).toBe(1);
+    expect((await t.service.budget()).used).toBe(1);
     expect((await t.store.recentRequests())[0]!.reason).toBe('WEBHOOK');
   });
 
@@ -445,7 +552,7 @@ describe('queue', () => {
       await t.drain();
     }
     // Four listings, four times a day, plus each detail page once.
-    expect((await t.store.budget()).consumed).toBeLessThanOrEqual(19);
+    expect((await t.service.budget()).used).toBeLessThanOrEqual(19);
   });
 });
 
@@ -510,7 +617,7 @@ describe('AI extraction', () => {
     expect(sent.tools).toBeUndefined();
     expect(sent.system).toContain('untrusted data');
     expect(sent.system).not.toContain('evil.example');
-    expect((await t.store.budget()).consumed).toBe(2);
+    expect((await t.service.budget()).used).toBe(2);
   });
 
   it('reuses an answer for the same text, across restarts', async () => {

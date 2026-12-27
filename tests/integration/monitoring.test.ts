@@ -13,7 +13,9 @@ async function working() {
 describe('reports', () => {
   it('show budget, coverage, queue, synchronization, deliveries and history', async () => {
     const t = await working();
-    expect(await t.read('budget')).toEqual({
+    const { sources, ...total } = await t.read('budget');
+    expect(sources.upsc).toMatchObject({ enabled: true, status: 'ACTIVE', used: 1, available: 37 });
+    expect(total).toEqual({
       maximum: 40,
       used: 1,
       remaining: 39,
@@ -21,6 +23,7 @@ describe('reports', () => {
       available: 37,
       windowHours: 24,
       nextAvailableAt: null,
+      nextUrgentAt: null,
       indiaDay: { date: expect.stringMatching(/^\d{4}-\d\d-\d\d$/), consumed: 1, maximum: 40 },
     });
     const coverage = await t.read('coverage');

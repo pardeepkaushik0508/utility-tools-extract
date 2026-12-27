@@ -63,7 +63,7 @@ export function authenticate(env: Env): RequestHandler {
   };
 }
 
-/** Runs after authentication. The only caller is one trusted server, so the budget is shared. */
+/** Runs after authentication. The only caller is one trusted server, so all callers share one limit. */
 export const limitRequests = (env: Env): RequestHandler =>
   rateLimit({
     windowMs: env.RATE_LIMIT_WINDOW_MS,

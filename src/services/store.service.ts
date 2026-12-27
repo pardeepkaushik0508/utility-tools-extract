@@ -36,7 +36,7 @@ export const REASONS = {
   SCHEDULED_REFRESH: 'The listing had not been looked at for the planned interval.',
 } as const;
 export type Reason = keyof typeof REASONS;
-/** Only these may spend the reserved part of the budget. */
+/** Only these may spend the reserved part of a source's budget. */
 export const URGENT_REASONS: readonly Reason[] = [
   'DEADLINE_VERIFICATION',
   'ADMIN_SYNC',
@@ -144,8 +144,8 @@ const JOB = `key, kind, source_id AS "sourceId", category, record_id AS "recordI
   enqueued_at AS "enqueuedAt", not_before AS "notBefore", attempts`;
 
 /**
- * Everything that must survive a restart, in PostgreSQL or one SQLite file (see sqlite.ts). All processes using the database share one
- * request budget: a request may only be sent after `reserve` has recorded it.
+ * Everything that must survive a restart, in PostgreSQL or one SQLite file (see sqlite.ts). All processes using the database share the
+ * request budget of each source: a request may only be sent after `reserve` has recorded it.
  */
 export class Store {
   readonly timings = new Timings();
@@ -235,17 +235,28 @@ export class Store {
 
   // ---- request budget --------------------------------------------------------------------------
 
-  /** When a request of this urgency could next start, judged by the budget alone. */
-  async #freeAt(urgent: boolean, now: number): Promise<number> {
+  /** When each source was sent the requests that still count, newest first. */
+  async #sent(now: number): Promise<Map<string, number[]>> {
+    const rows = await this.#all<{ sourceId: string; at: number }>(
+      'SELECT source_id AS "sourceId", at FROM requests WHERE at > $1 ORDER BY at DESC',
+      now - DAY_MS,
+    );
+    const sent = new Map<string, number[]>();
+    for (const { sourceId, at } of rows) {
+      const times = sent.get(sourceId);
+      if (times) times.push(at);
+      else sent.set(sourceId, [at]);
+    }
+    return sent;
+  }
+
+  /** When a source sent these requests may get one of this urgency, judged by its budget alone. */
+  #freeAt(sent: number[] | undefined, urgent: boolean, now: number): number {
     const limit = this.#env.MAX_REQUESTS_PER_24_HOURS - (urgent ? 0 : this.#env.RESERVED_REQUESTS);
     if (limit <= 0) return now + DAY_MS;
     // The newest `limit` requests must include one that has already left the window.
-    const row = await this.#get<{ at: number }>(
-      'SELECT at FROM requests WHERE at > $1 ORDER BY at DESC LIMIT 1 OFFSET $2',
-      now - DAY_MS,
-      limit - 1,
-    );
-    return row ? row.at + DAY_MS : now;
+    const at = sent?.[limit - 1];
+    return at === undefined ? now : at + DAY_MS;
   }
 
   reserve(
@@ -261,7 +272,8 @@ export class Store {
         await this.count('duplicateRequestsPrevented');
         return { state: 'ALREADY_SAVED' };
       }
-      const until = await this.#freeAt(URGENT_REASONS.includes(intent.reason), now);
+      const sent = (await this.#sent(now)).get(sourceId);
+      const until = this.#freeAt(sent, URGENT_REASONS.includes(intent.reason), now);
       if (until > now) return { state: 'EXHAUSTED', until };
       // A crashed worker never finishes its request; its slot is free once the timeout has passed.
       const { active, last } = (await this.#get<{ active: number; last: number | null }>(
@@ -297,29 +309,35 @@ export class Store {
     );
   }
 
-  async budget() {
+  /** The budget of each of these sources. None of them takes from another. */
+  async budgets(sourceIds: string[]) {
     const now = Date.now();
     const maximum = this.#env.MAX_REQUESTS_PER_24_HOURS;
     const today = todayInIndia(now);
-    const { consumed, sinceMidnight } = (await this.#get<{
-      consumed: number;
-      sinceMidnight: number;
-    }>(
-      `SELECT count(*) AS consumed, count(*) FILTER (WHERE at >= $2) AS "sinceMidnight"
-       FROM requests WHERE at > $1`,
-      now - DAY_MS,
-      Date.parse(`${today}T00:00:00+05:30`),
-    ))!;
-    return {
-      maximumPer24Hours: maximum,
-      consumed,
-      remaining: Math.max(0, maximum - consumed),
-      // Any 24 hours hold at most `maximum` requests, so a calendar day in India never holds more.
-      indiaDay: { date: today, consumed: sinceMidnight, maximum },
-      reservedForUrgent: this.#env.RESERVED_REQUESTS,
-      nextRequestAt: await this.#freeAt(false, now),
-      nextUrgentRequestAt: await this.#freeAt(true, now),
-    };
+    const midnight = Date.parse(`${today}T00:00:00+05:30`);
+    const all = await this.#sent(now);
+    return new Map(
+      sourceIds.map((id) => {
+        const sent = all.get(id) ?? [];
+        return [
+          id,
+          {
+            maximumPer24Hours: maximum,
+            consumed: sent.length,
+            remaining: Math.max(0, maximum - sent.length),
+            // Any 24 hours hold at most `maximum` requests, so a calendar day in India never holds more.
+            indiaDay: {
+              date: today,
+              consumed: sent.filter((at) => at >= midnight).length,
+              maximum,
+            },
+            reservedForUrgent: this.#env.RESERVED_REQUESTS,
+            nextRequestAt: this.#freeAt(sent, false, now),
+            nextUrgentRequestAt: this.#freeAt(sent, true, now),
+          },
+        ];
+      }),
+    );
   }
 
   async recentRequests() {
@@ -363,22 +381,6 @@ export class Store {
       redirects: sum((r) => r.kind === 'REDIRECT'),
       retries: sum((r) => r.kind === 'RETRY'),
     };
-  }
-
-  /** Sources that made `limit` requests in the window, and when each falls below it again. */
-  async sourcesAtLimit(limit: number): Promise<Map<string, number>> {
-    const rows = await this.#all<{ sourceId: string; at: number }>(
-      'SELECT source_id AS "sourceId", at FROM requests WHERE at > $1 ORDER BY at DESC',
-      Date.now() - DAY_MS,
-    );
-    const seen = new Map<string, number>();
-    const full = new Map<string, number>();
-    for (const { sourceId, at } of rows) {
-      const n = (seen.get(sourceId) ?? 0) + 1;
-      seen.set(sourceId, n);
-      if (n === limit) full.set(sourceId, at + DAY_MS);
-    }
-    return full;
   }
 
   // ---- saved pages -----------------------------------------------------------------------------
@@ -706,26 +708,23 @@ export class Store {
    * the job becomes visible again by itself, later each time: a document that crashes the process
    * must not use up the request budget.
    */
-  claim(
-    leaseMs: number,
-    aiReady: boolean,
-    mayFetch = true,
-    /** Used up their share of the budget; only urgent work may still contact them. */
-    sourcesAtLimit: string[] = [],
-  ): Promise<Job | undefined> {
+  claim(leaseMs: number, aiReady: boolean, mayFetch = true): Promise<Job | undefined> {
     return this.#exclusive(async () => {
       const now = Date.now();
+      const sent = [...(await this.#sent(now))];
+      const usedUp = (urgent: boolean) =>
+        sent.filter(([, times]) => this.#freeAt(times, urgent, now) > now).map(([id]) => id);
       const job = await this.#get<Job>(
         `SELECT ${JOB} FROM jobs WHERE not_before <= $1 AND (
-           (kind = 'AI' AND $2) OR (kind <> 'AI' AND (
-             ($3 AND NOT (source_id = ANY($6))) OR ($4 AND reason = ANY($5)))))
+           (kind = 'AI' AND $2) OR (kind <> 'AI' AND $3 AND NOT (source_id = ANY($4)) AND (
+             reason = ANY($5) OR NOT (source_id = ANY($6)))))
          ORDER BY priority::bigint * ${AGING_MS} + enqueued_at, key COLLATE "C" LIMIT 1`,
         now,
         aiReady,
-        mayFetch && (await this.#freeAt(false, now)) <= now,
-        mayFetch && (await this.#freeAt(true, now)) <= now,
+        mayFetch,
+        usedUp(true),
         URGENT_REASONS,
-        sourcesAtLimit,
+        usedUp(false),
       );
       if (!job) return undefined;
       const hiddenFor = Math.min(leaseMs * 4 ** Math.min(job.attempts, 9), DAY_MS);

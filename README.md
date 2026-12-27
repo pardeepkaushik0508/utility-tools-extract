@@ -4,7 +4,7 @@ A small API that reads approved public government notification pages and returns
 
 - **Off by default.** No source is contacted until you enable it.
 - **Never guesses.** Unclear or contradictory facts are returned as `null` with the original text kept.
-- **Frugal.** At most 40 external requests in any 24 hours, sent only for a recorded reason. Saved pages, records and the request history are kept in PostgreSQL, or in one SQLite file, and survive restarts and redeploys.
+- **Frugal.** At most 40 requests to each source in any 24 hours, sent only for a recorded reason. Saved pages, records and the request history are kept in PostgreSQL, or in one SQLite file, and survive restarts and redeploys.
 - **Closed.** Callers choose a source id and a category, never a URL.
 
 ## Quick start

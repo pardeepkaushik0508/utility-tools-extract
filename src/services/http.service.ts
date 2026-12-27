@@ -73,7 +73,7 @@ export class HttpService {
 
   /**
    * The only way to the network: waits for the shared slot and the source's own spacing, and records
-   * the request against the 24-hour budget before it is sent.
+   * the request against the source's 24-hour budget before it is sent.
    */
   async #reserve(
     source: SourceConfig,
@@ -93,7 +93,7 @@ export class HttpService {
         throw new AppError(
           'REQUEST_BUDGET_EXHAUSTED',
           503,
-          'The rolling 24-hour limit on external requests is used up.',
+          'The rolling 24-hour limit on requests to this source is used up.',
           Math.max(1, Math.ceil((r.until - Date.now()) / 1000)),
         );
       }

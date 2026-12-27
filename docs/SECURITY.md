@@ -51,7 +51,7 @@ Contract and secret rotation: [integrations/utilitytools](../integrations/utilit
 
 ## Limits
 
-At most 40 external requests in a rolling 24 hours, one at a time, enforced in the store before anything is sent. The service will not start with a higher limit.
+At most 40 requests to each source in a rolling 24 hours, one at a time over all sources, enforced in the store before anything is sent. The service will not start with a higher limit.
 
 Rate limit per window, body size (128 KB), request/header timeouts, 100 connections, bounded queues, an operation deadline, a circuit breaker per source, and bounded caches that are cleared at `MEMORY_SOFT_LIMIT_MB`.
 

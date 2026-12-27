@@ -75,9 +75,9 @@ Each is a test in `tests/integration/homepage.test.ts` and passes on PostgreSQL 
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MAX_SOURCE_SHARE_PERCENT` | 60 | New. Largest share of the limit for one source while several are enabled |
+| `MAX_SOURCE_SHARE_PERCENT` | 60 | Removed since: every source has its own limit ([REQUEST_BUDGET.md](REQUEST_BUDGET.md)) |
 | `HISTORICAL_DISCOVERY` | false | New |
-| `CACHE_MAX_ENTRIES` | 300, was 200 | Saved pages. Raise it where it is set to 200 explicitly |
+| `CACHE_MAX_ENTRIES` | 300, was 200; 600 since | Saved pages. Raise it where it is set lower explicitly |
 | `ENABLE_SECONDARY_SOURCES`, `PERMISSION_CONFIRMED_SOURCES` | off | `true` and `sarkariresult-com` switch the source on, once permission is held |
 | `DELIVERY_URL`, `DELIVERY_API_KEY`, `DELIVERY_SIGNING_SECRET` | unset | Without them deliveries are disabled; `GET /api/v1/deliveries` gives this as `disabledReason` |
 

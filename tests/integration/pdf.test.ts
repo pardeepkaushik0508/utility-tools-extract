@@ -113,7 +113,7 @@ describe('documents of notifications', () => {
     await t.post('/api/v1/extract', { sourceId: 'upsc', category: 'latest_jobs' });
     await t.drain();
     expect((await t.read()).totalVacancies).toBe(30);
-    expect((await t.store.budget()).consumed).toBe(2);
+    expect((await t.service.budget()).used).toBe(2);
     t.agent.assertNoPendingInterceptors();
   });
 
@@ -158,10 +158,10 @@ describe('documents of notifications', () => {
     const t = await feed();
     t.mock(FILE, 403);
     await t.drain();
-    const used = (await t.store.budget()).consumed;
+    const used = (await t.service.budget()).used;
     await t.post('/api/v1/sync', { categories: ['results'] });
     await t.post('/api/v1/process-pending', {});
-    expect((await t.store.budget()).consumed).toBe(used);
+    expect((await t.service.budget()).used).toBe(used);
     const status = body(await t.get('/api/v1/sources/upsc/status')).data;
     expect(status.health.status).toBe('ACCESS_DENIED');
   });

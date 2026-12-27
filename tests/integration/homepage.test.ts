@@ -477,7 +477,7 @@ describe('failures after a download', () => {
   });
 });
 
-describe('sharing the budget', () => {
+describe('claiming work', () => {
   const detail = (sourceId: string, n: number): NewJob => ({
     kind: 'DETAIL',
     sourceId,
@@ -487,20 +487,22 @@ describe('sharing the budget', () => {
     priority: n,
   });
 
-  it('passes over a source that used its share, unless the work is urgent', async () => {
-    const { store } = start();
-    const intent = { reason: 'MISSING_DETAILS', key: 'x', since: Infinity } as const;
-    for (let i = 0; i < 3; i++) {
-      const r = await store.reserve('a', '/', 'INITIAL', intent, 0);
+  it('passes over a source without budget, and keeps its reserve for urgent work', async () => {
+    const { store } = start({ MAX_REQUESTS_PER_24_HOURS: '3', RESERVED_REQUESTS: '1' });
+    const spend = async (reason: 'MISSING_DETAILS' | 'ADMIN_SYNC') => {
+      const r = await store.reserve('a', '/', 'INITIAL', { reason, key: 'x', since: Infinity }, 0);
       if (r.state === 'GRANTED') await store.finish(r.id, 'HTTP 200');
-    }
-    expect([...(await store.sourcesAtLimit(4)).keys()]).toEqual([]);
-    const full = [...(await store.sourcesAtLimit(3)).keys()];
-    expect(full).toEqual(['a']);
+    };
+    await spend('MISSING_DETAILS');
+    await spend('MISSING_DETAILS');
     for (const job of [detail('a', 1), detail('b', 5)]) await store.enqueue(job);
-    expect((await store.claim(1, false, true, full))!.sourceId).toBe('b');
+    expect((await store.claim(HOUR, false))!.sourceId).toBe('b');
+    expect(await store.claim(HOUR, false)).toBeUndefined();
     await store.enqueue({ ...detail('a', 2), reason: 'DEADLINE_VERIFICATION' });
-    expect((await store.claim(1, false, true, full))!.recordId).toBe('a-2');
+    expect((await store.claim(HOUR, false))!.recordId).toBe('a-2');
+    await spend('ADMIN_SYNC');
+    await store.enqueue({ ...detail('a', 3), reason: 'DEADLINE_VERIFICATION' });
+    expect(await store.claim(HOUR, false)).toBeUndefined();
   });
 });
 

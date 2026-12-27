@@ -10,7 +10,7 @@ Start with `GET /api/v1/sources`: `health.status` and `lastErrorCode` explain mo
 | 403 `SOURCE_DISABLED` | Source is not enabled | See [SOURCE_REVIEW.md](SOURCE_REVIEW.md) |
 | `ACCESS_DENIED` | The site refused (401/403). Requests to it have stopped | Contact the site. After access is granted, `POST /sources/:id/test` resumes it. Do not work around it |
 | `RATE_LIMITED` source | The site asked for a pause | Wait until `pausedUntil` |
-| `REQUEST_BUDGET_EXHAUSTED` | The 24-hour limit is used up. Saved data is still served, and queued work resumes by itself | Wait until `requestBudget.nextRequestAt`; `recentRequests` in `/statistics` shows what used it |
+| `REQUEST_BUDGET_EXHAUSTED` | The 24-hour limit of this source is used up. Other sources go on. Saved data is still served, and queued work resumes by itself | Wait until `sources.<id>.nextAvailableAt` in `GET /api/v1/budget`; `recentRequests` in `/statistics` shows what used it |
 | Start fails naming `DATABASE_URL` | It is missing, or neither a `postgresql://` address nor `sqlite:` with a full path | Set it |
 | `could not prepare the database` at start | The database is unreachable or the user may not create tables | Check the address; the user needs rights on the schema |
 | `is not on a persistent disk`, `unable to open database file` | The SQLite file is outside a mounted disk, or its folder is missing | Mount the disk; the folder is never created, so that a missing disk is noticed |

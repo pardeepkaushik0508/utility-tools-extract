@@ -43,7 +43,7 @@ describe('when the database is away', () => {
   it('reports a refused connection the same way, without the address', async () => {
     const url = 'postgresql://user:secret-pw@127.0.0.1:1/x';
     const store = new Store(setup().env, { error: () => {} }, createPool(url, { error: () => {} }));
-    const error: Error = await store.budget().then(
+    const error: Error = await store.budgets([]).then(
       () => new Error('no error'),
       (e: Error) => e,
     );

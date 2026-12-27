@@ -21,11 +21,11 @@ Create two different secrets with `npm run generate-secret`. Both applications n
 | `DELIVERY_SIGNING_SECRET` | Second secret, at least 32 characters | `DATA_EXTRACT_SIGNING_SECRET` |
 | `API_KEY` | Already set | `DATA_EXTRACT_SERVICE_KEY`, for signals (optional) |
 | – | – | `DATA_EXTRACT_URL`: the `https://` address of this service, for signals (optional) |
-| `CACHE_MAX_ENTRIES` | `300` | – |
+| `CACHE_MAX_ENTRIES` | `600` | – |
 
 - The three `DELIVERY_*` values belong together: with only some of them the service does not start. `API_KEY` and both secrets must all differ.
 - Set UtilityTools first. Until it has both secrets it answers 404, and deliveries here wait.
-- `CACHE_MAX_ENTRIES=300` is the default. Set it where an older `.env` says 200.
+- `CACHE_MAX_ENTRIES=600` is the default, enough for two sources. Set it where an older `.env` says less.
 
 ## Who decides what
 

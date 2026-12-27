@@ -165,13 +165,16 @@ describe('daily budget in India', () => {
     expect(await spend(30)).toBe('OK');
     at(evening + HOUR); // 00:30 on the next day
     expect(await spend(11)).toBe('EXHAUSTED');
-    expect(await t.store.budget()).toMatchObject({
-      consumed: 40,
+    expect((await t.service.budget()).sources.gssc).toMatchObject({
+      used: 40,
       indiaDay: { date: '2098-12-26', consumed: 10, maximum: 40 },
     });
     at(evening + 24 * HOUR); // The first 30 are a day old; the 10 still count.
     expect(await spend(31)).toBe('EXHAUSTED');
-    expect((await t.store.budget()).indiaDay).toMatchObject({ date: '2098-12-26', consumed: 40 });
+    expect((await t.service.budget()).sources.gssc!.indiaDay).toMatchObject({
+      date: '2098-12-26',
+      consumed: 40,
+    });
   });
 });
 

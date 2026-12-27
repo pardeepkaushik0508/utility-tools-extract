@@ -998,17 +998,17 @@ export class ExtractionService {
       },
     );
     if (!pages.length) return null;
-    // Listings may take half the budget at most; the rest is for details and documents.
+    // Listings may take half of their source's budget at most; the rest is for details and documents.
     const perDay = Math.max(1, Math.floor(this.#env.MAX_REQUESTS_PER_24_HOURS / 2));
-    const interval = Math.max(
-      this.#env.REFRESH_INTERVAL_HOURS * HOUR_MS,
-      (pages.length * DAY_MS) / perDay,
-    );
     const now = Date.now();
     const queued = new Set((await this.#store.jobs()).map((j) => j.key));
     let next: number | null = null;
     for (const { source, category } of pages) {
       const { url } = this.#listingPage(source, category);
+      const interval = Math.max(
+        this.#env.REFRESH_INTERVAL_HOURS * HOUR_MS,
+        (pages.filter((p) => p.source === source).length * DAY_MS) / perDay,
+      );
       const due = ((await this.#store.pageFetchedAt(url)) ?? 0) + interval;
       if (due > now) next = Math.min(next ?? due, due);
       else if (!queued.has(`LISTING|${source.id}|${category}`))
@@ -1032,14 +1032,6 @@ export class ExtractionService {
     return now < midnight + to * HOUR_MS ? now : midnight + DAY_MS + from * HOUR_MS;
   }
 
-  /** Sources whose queued work must wait for the others, and until when. A single source has it all. */
-  async #sourcesAtLimit(): Promise<Map<string, number>> {
-    const enabled = SOURCES.filter((s) => ADAPTERS[s.id] && isEnabled(s, this.#env));
-    const { MAX_REQUESTS_PER_24_HOURS: budget, MAX_SOURCE_SHARE_PERCENT: share } = this.#env;
-    if (enabled.length < 2) return new Map();
-    return this.#store.sourcesAtLimit(Math.max(1, Math.floor((budget * share) / 100)));
-  }
-
   /** Runs the most urgent eligible job. False when nothing may run now. */
   async runNextJob(lane: 'SOURCES' | 'AI' | 'ALL' = 'ALL'): Promise<boolean> {
     if (lane !== 'AI') {
@@ -1051,7 +1043,6 @@ export class ExtractionService {
       JOB_LEASE_MS,
       lane !== 'SOURCES' && this.#ai.state === 'READY',
       lane !== 'AI' && this.#opensAt(now) <= now,
-      lane === 'AI' ? [] : [...(await this.#sourcesAtLimit()).keys()],
     );
     if (!job) return false;
     try {
@@ -1293,18 +1284,18 @@ export class ExtractionService {
     // First, because they can add jobs.
     const deadline = lane === 'AI' ? null : await this.#queueDeadlineChecks();
     const refresh = lane === 'AI' ? null : await this.#queueRefreshes();
-    const atLimit = await this.#sourcesAtLimit();
     const opens = this.#opensAt(Date.now());
-    const { nextRequestAt, nextUrgentRequestAt } = await this.#store.budget();
-    const times = (await this.#store.jobs())
+    const jobs = await this.#store.jobs();
+    const budgets = await this.#store.budgets(jobs.map((j) => j.sourceId));
+    const times = jobs
       .filter((j) =>
         j.kind === 'AI' ? lane !== 'SOURCES' && this.#ai.state === 'READY' : lane !== 'AI',
       )
       .map((j) => {
         if (j.kind === 'AI') return j.notBefore;
-        if (URGENT_REASONS.includes(j.reason))
-          return Math.max(j.notBefore, nextUrgentRequestAt, opens);
-        return Math.max(j.notBefore, nextRequestAt, opens, atLimit.get(j.sourceId) ?? 0);
+        const { nextRequestAt, nextUrgentRequestAt } = budgets.get(j.sourceId)!;
+        const free = URGENT_REASONS.includes(j.reason) ? nextUrgentRequestAt : nextRequestAt;
+        return Math.max(j.notBefore, free, opens);
       });
     if (deadline !== null) times.push(deadline);
     if (refresh !== null) times.push(refresh);
@@ -1468,17 +1459,61 @@ export class ExtractionService {
 
   // ---- reports ---------------------------------------------------------------------------------
 
+  /** Each source's own budget, and sums for monitoring only: no request is refused because of a sum. */
   async budget() {
-    const b = await this.#store.budget();
+    const budgets = await this.#store.budgets(SOURCES.map((s) => s.id));
+    const health = await this.#healthReports();
+    const now = Date.now(); // After the store took its own, or a free source would seem to wait.
+    const sources = SOURCES.map((source, i) => {
+      const b = budgets.get(source.id)!;
+      const { status, consecutiveFailures, pausedUntil } = health[i]!;
+      const enabled = isEnabled(source, this.#env);
+      const paused = pausedUntil ? Date.parse(pausedUntil) : 0;
+      const usable = enabled && status !== 'ACCESS_DENIED';
+      // Null when it may be contacted now, or, with `eligible` false, when no time is known.
+      const next = (at: number) =>
+        usable && Math.max(at, paused) > now ? iso(Math.max(at, paused)) : null;
+      const nextAvailableAt = next(b.nextRequestAt);
+      return {
+        id: source.id,
+        enabled,
+        status,
+        consecutiveFailures,
+        pausedUntil,
+        maximum: b.maximumPer24Hours,
+        used: b.consumed,
+        remaining: b.remaining,
+        reserved: b.reservedForUrgent,
+        available: Math.max(0, b.remaining - b.reservedForUrgent),
+        indiaDay: b.indiaDay,
+        eligible: usable && !nextAvailableAt,
+        nextAvailableAt,
+        nextUrgentAt: next(b.nextUrgentRequestAt),
+      };
+    });
+    type Row = (typeof sources)[number];
+    const active = sources.filter((s) => s.enabled);
+    const sum = (rows: Row[], of: (s: Row) => number) => rows.reduce((n, s) => n + of(s), 0);
+    const maximum = sum(active, (s) => s.maximum);
+    const usable = active.filter((s) => s.status !== 'ACCESS_DENIED');
+    const earliest = (times: (string | null)[]) =>
+      times.includes(null) ? null : (times.sort()[0] ?? null);
     return {
-      maximum: b.maximumPer24Hours,
-      used: b.consumed,
-      remaining: b.remaining,
-      reserved: b.reservedForUrgent,
-      available: Math.max(0, b.remaining - b.reservedForUrgent),
+      maximum,
+      // Includes sources that were switched off after they were contacted.
+      used: sum(sources, (s) => s.used),
+      remaining: sum(active, (s) => s.remaining),
+      reserved: sum(active, (s) => s.reserved),
+      available: sum(active, (s) => s.available),
       windowHours: 24,
-      indiaDay: b.indiaDay,
-      nextAvailableAt: b.nextRequestAt > Date.now() ? iso(b.nextRequestAt) : null,
+      indiaDay: {
+        date: todayInIndia(now),
+        consumed: sum(sources, (s) => s.indiaDay.consumed),
+        maximum,
+      },
+      nextAvailableAt: earliest(usable.map((s) => s.nextAvailableAt)),
+      nextUrgentAt: earliest(usable.map((s) => s.nextUrgentAt)),
+      sources: Object.fromEntries(sources.map(({ id, ...s }) => [id, s])),
     };
   }
 
@@ -1582,7 +1617,7 @@ export class ExtractionService {
 
   async statistics() {
     const jobs = await this.#store.jobs();
-    const budget = await this.#store.budget();
+    const budget = await this.budget();
     const health = await this.#healthReports();
     const rows = await this.#store.coverageRows();
     const notifications = coverage(rows);
@@ -1602,9 +1637,14 @@ export class ExtractionService {
       duplicateRequestsPrevented: await this.#store.counter('duplicateRequestsPrevented'),
       detailsHeldByUtilityTools: await this.#store.counter('detailsHeldByUtilityTools'),
       requestBudget: {
-        ...budget,
-        nextRequestAt: iso(budget.nextRequestAt),
-        nextUrgentRequestAt: iso(budget.nextUrgentRequestAt),
+        maximumPer24Hours: budget.maximum,
+        consumed: budget.used,
+        remaining: budget.remaining,
+        reservedForUrgent: budget.reserved,
+        indiaDay: budget.indiaDay,
+        nextRequestAt: budget.nextAvailableAt ?? iso(Date.now()),
+        nextUrgentRequestAt: budget.nextUrgentAt ?? iso(Date.now()),
+        sources: budget.sources,
       },
       synchronization: await this.#synchronization(
         jobs,

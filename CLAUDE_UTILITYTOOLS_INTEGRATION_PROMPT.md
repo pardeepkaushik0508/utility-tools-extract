@@ -51,7 +51,7 @@ Base URL from `GOV_FETCHER_BASE_URL`. Every `/api/v1` call needs `Authorization:
 | `POST /api/v1/sync` | All enabled sources, with change detection. For reconciliation, not polling |
 | `GET /api/v1/statistics` | `requestBudget`, `synchronization`, `notifications` (coverage), `ai`, `sourceHealth`, `recentRequests` with the reason for each |
 
-The service may send at most **40 requests to sources in any 24 hours**. That is a limit, not a target. It keeps pages and records across restarts, fetches missing details and re-checks close deadlines from its own queue, and answers from stored data whenever it can. Never design anything that refreshes on a short timer.
+The service may send at most **40 requests to each source in any 24 hours**. That is a limit, not a target. It keeps pages and records across restarts, fetches missing details and re-checks close deadlines from its own queue, and answers from stored data whenever it can. Never design anything that refreshes on a short timer.
 
 Success: `{ success: true, requestId, data, meta }`. Failure: `{ success: false, requestId, error: { code, message } }`. Unknown request fields are refused with 400.
 

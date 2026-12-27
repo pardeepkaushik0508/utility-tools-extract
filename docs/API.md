@@ -32,7 +32,7 @@ Keys are never accepted in the query string. Unknown fields and query parameters
 | `POST /api/v1/sync` | Extract across sources and report changes | If not cached |
 | `POST /api/v1/signals` | Queue a refresh because there is news | Later, from the queue |
 | `GET /api/v1/statistics` | Budget, queue, coverage, health and the reason for each request | No |
-| `GET /api/v1/budget` | Requests used and left in the rolling 24 hours | No |
+| `GET /api/v1/budget` | Requests used and left in the rolling 24 hours, per source and in total | No |
 | `GET /api/v1/coverage` | Sources, records and pending work per category | No |
 | `GET /api/v1/queue` | Waiting jobs, the 50 most urgent in detail | No |
 | `GET /api/v1/sync/status` | Last and next synchronization, health of each source | No |
@@ -42,7 +42,7 @@ Keys are never accepted in the query string. Unknown fields and query parameters
 | `POST /api/v1/process-pending` | Run queued jobs now. Body: `maxJobs` (1–40, default 10) | **Yes**, if jobs need it |
 | `POST /api/v1/deliveries/retry` | Queue rejected and given-up deliveries again. Body: `{}` | No |
 
-Any call that would contact a source is subject to the request budget. `GET /notifications` costs nothing, survives restarts and keeps the newest 20,000 records; poll it as often as you like.
+Any call that would contact a source is subject to that source's request budget. `GET /notifications` costs nothing, survives restarts and keeps the newest 20,000 records; poll it as often as you like.
 
 ### GET /api/v1/notifications
 
@@ -101,11 +101,25 @@ For authorised webhooks, a source's own update signal, and administrators. Uses 
 
 `type` is `SOURCE_UPDATE`, `WEBHOOK` or `ADMIN_SYNC`; without `categories`, all listings of the source are refreshed. No URL is accepted. `data[]` is `{ category, alreadyQueued, notBefore }`. Repeated signals about a listing cause at most one request in 15 minutes. `ADMIN_SYNC` may use the reserved requests.
 
+### GET /api/v1/budget
+
+`sources` has one entry per source. Only these limit anything:
+
+| Field | Content |
+|---|---|
+| `enabled`, `status`, `consecutiveFailures`, `pausedUntil` | Authorisation, health and cooldown of this source |
+| `maximum`, `used`, `remaining`, `reserved`, `available` | Rolling 24 hours. `available` leaves out what is reserved for urgent work |
+| `eligible` | An ordinary request may be sent now |
+| `nextAvailableAt`, `nextUrgentAt` | When budget and cooldown allow the next ordinary or urgent request. Null: now, or, while the source is disabled or `ACCESS_DENIED`, never by itself |
+| `indiaDay` | Requests of the current calendar day in India |
+
+The same names outside `sources` are totals for monitoring. `used` adds up all sources, the others only the enabled ones. Queued work also waits for `OPERATING_HOURS`; `synchronization.nextEligibleAt` in the statistics includes that.
+
 ### GET /api/v1/statistics
 
 | Field | Content |
 |---|---|
-| `requestBudget` | `maximumPer24Hours`, `consumed`, `remaining`, `reservedForUrgent`, `nextRequestAt`, `nextUrgentRequestAt` |
+| `requestBudget` | Totals: `maximumPer24Hours`, `consumed`, `remaining`, `reservedForUrgent`, `indiaDay`, `nextRequestAt`, `nextUrgentRequestAt`; and `sources`, as in `GET /budget` |
 | `synchronization` | `nextEligibleAt` (null: nothing to do), `lastSuccessfulAt`, `queuedListings`, `missingDetailPages`, `pendingDocuments`, `queuedDeadlineChecks` |
 | `notifications` | `total`, `complete`, `pending`, `byStatus`, `byCategory` (`records`, `complete`, `withDetails`) |
 | `cachedPages`, `storedRecords`, `duplicateRequestsPrevented` | Totals |

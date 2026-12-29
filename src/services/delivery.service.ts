@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Agent, request, type Dispatcher } from 'undici';
 import { z } from 'zod';
 import type { Env } from '../config/env.ts';
+import { SOURCES } from '../config/sources.ts';
 import { createSafeLookup } from '../security/network-guard.ts';
 import { signDelivery } from '../security/signature.ts';
 import type { Logger } from '../utils/logger.ts';
@@ -37,6 +38,10 @@ export interface Lookup {
   category: Category;
 }
 
+/** The receiver says its version in this header; one that files records better gets them once more. */
+const RECEIVER_VERSION = 'x-extract-receiver';
+const SECONDARY = SOURCES.filter((s) => s.type === 'secondary').map((s) => s.id);
+
 type Outcome =
   | { kind: 'DELIVERED' | 'REJECTED'; detail: string }
   | { kind: 'RETRY'; detail: string; waitMs: number };
@@ -65,6 +70,7 @@ export class DeliveryService implements Worker {
   /** While the receiver fails, all deliveries wait, not only the one that found out. */
   #pausedUntil = 0;
   #failures = 0;
+  #receiver: number | undefined;
   #lookupPausedUntil = 0;
 
   constructor(env: Env, store: Store, log: Logger, shutdown: AbortSignal, dispatcher?: Dispatcher) {
@@ -175,7 +181,10 @@ export class DeliveryService implements Worker {
       const res = await this.#post(url, id, { pages });
       const answer =
         res.statusCode === 200 ? lookupAnswer.safeParse(JSON.parse(await textOf(res.body))) : null;
-      if (answer?.success && answer.data.deliveryId === id) return new Set(answer.data.known);
+      if (answer?.success && answer.data.deliveryId === id) {
+        await this.#heard(res.headers[RECEIVER_VERSION]);
+        return new Set(answer.data.known);
+      }
       if (!answer) await res.body.dump({ limit: MAX_ACK_BYTES });
       error = answer ? 'BAD_ACKNOWLEDGEMENT' : `HTTP_${res.statusCode}`;
     } catch (err) {
@@ -187,6 +196,19 @@ export class DeliveryService implements Worker {
       'UtilityTools could not be asked what it has',
     );
     return null;
+  }
+
+  /** Costs no request at a source. Records on their way already are not queued twice. */
+  async #heard(header: string | string[] | undefined): Promise<void> {
+    const version = Number(header);
+    if (!Number.isSafeInteger(version)) return;
+    this.#receiver ??= await this.#store.counter('receiverVersion');
+    if (version <= this.#receiver) return;
+    const queued = await this.#store.redeliver(SECONDARY);
+    await this.#store.count('receiverVersion', version - this.#receiver);
+    this.#receiver = version;
+    this.#log.info({ operation: 'redeliver', version, records: queued }, 'records sent once more');
+    this.onWork?.();
   }
 
   async #send({ id, revision, detailUrl, record }: Delivery): Promise<Outcome> {
@@ -205,6 +227,7 @@ export class DeliveryService implements Worker {
       const ack = acknowledgement.safeParse(JSON.parse(await textOf(res.body)));
       // Any other page that answers 200 must not count as delivered.
       if (!ack.success || ack.data.deliveryId !== id) return retry('BAD_ACKNOWLEDGEMENT');
+      await this.#heard(res.headers[RECEIVER_VERSION]);
       return { kind: 'DELIVERED', detail: ack.data.result };
     } catch (err) {
       if (err instanceof SyntaxError) return retry('BAD_ACKNOWLEDGEMENT');

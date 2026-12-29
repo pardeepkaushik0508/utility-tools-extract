@@ -61,3 +61,7 @@ Create two different secrets with `npm run generate-secret`. Both applications n
 3. Compare the first waiting records with their official notices. Then switch auto-publish on.
 
 To stop: switch auto-publish or the single source off in the admin panel; or remove `DATA_EXTRACT_API_KEY` and restart, after which deliveries wait here. Published posts stay.
+
+## Receiver version
+
+UtilityTools answers with an `X-Extract-Receiver` header. When its number rises, this service sends every job-news record it has read in detail once more, from its own database and without a request at a source. So the two can be deployed in any order.

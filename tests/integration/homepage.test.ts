@@ -3,7 +3,8 @@ import type Anthropic from '@anthropic-ai/sdk';
 import { PARSER_VERSION } from '../../src/config/constants.ts';
 import { DAY_MS, type NewJob } from '../../src/services/store.service.ts';
 import { createPool } from '../../src/services/database.ts';
-import { body, fixture, HTML, newDatabase, setup } from '../helpers.ts';
+import { DeliveryService } from '../../src/services/delivery.service.ts';
+import { body, fixture, HTML, newDatabase, newKey, setup } from '../helpers.ts';
 
 const ORIGIN = 'https://www.sarkariresult.com';
 const HEADINGS = {
@@ -533,6 +534,53 @@ describe('completing what is incomplete', () => {
     expect(after.verification.conflicts).toEqual([]);
     expect((await delivered()).rows).toHaveLength(2);
     expect([...t.received, ...restarted.received]).toEqual([]);
+  });
+});
+
+describe('a receiver that files records better', () => {
+  it('gets the records read in detail once more, once, and an older one gets nothing new', async () => {
+    at(T0);
+    const t = start({
+      DELIVERY_URL: 'https://receiver.example/in',
+      DELIVERY_API_KEY: newKey(),
+      DELIVERY_SIGNING_SECRET: newKey(),
+      MAX_REQUESTS_PER_24_HOURS: '3',
+      RESERVED_REQUESTS: '0',
+    });
+    let version = '';
+    const sent: string[] = [];
+    t.agent
+      .get('https://receiver.example')
+      .intercept({ path: '/in', method: 'POST' })
+      .reply(({ body }) => {
+        const { deliveryId, record } = JSON.parse(body as string);
+        sent.push(record.extraction.level);
+        return {
+          statusCode: 200,
+          data: { success: true, deliveryId, result: 'UPDATED' },
+          responseOptions: { headers: version ? { 'x-extract-receiver': version } : {} },
+        };
+      })
+      .persist();
+    const deliver = async () => {
+      sent.length = 0;
+      const d = new DeliveryService(t.env, t.store, t.log, new AbortController().signal, t.agent);
+      while (await d.runNextJob());
+      return [...sent].sort();
+    };
+    t.site.home = home(many(5));
+    await t.discover(); // The homepage and two of five pages.
+    expect(await deliver()).toEqual(['DETAIL', 'DETAIL', 'LISTING', 'LISTING', 'LISTING']);
+    expect(await deliver()).toEqual([]);
+
+    version = '2';
+    at(T0 + 25 * HOUR);
+    await t.drain();
+    expect(t.received).toHaveLength(6);
+    // The three pages read now, and the two that the older version got.
+    expect(await deliver()).toEqual(Array(5).fill('DETAIL'));
+    expect(await deliver()).toEqual([]);
+    expect(t.received).toHaveLength(6);
   });
 });
 

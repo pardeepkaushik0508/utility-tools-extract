@@ -535,7 +535,8 @@ async function store({ revision, record, detailUrl }, { again = false } = {}) {
   const known = await Extract.findById(record.id).lean();
   const page = detailUrl || known?.detailUrl || record.source.url;
   if (known && !again) {
-    if (known.fingerprint === record.fingerprint) return 'DUPLICATE';
+    // Without its page's address it was stored by an earlier version, which filed some records wrongly.
+    if (known.fingerprint === record.fingerprint && (known.detailUrl || isOfficial(record) || record.extraction.level !== 'DETAIL')) return 'DUPLICATE';
     // Late, or only a headline where the details are known already.
     if (revision < known.revision) return 'IGNORED';
     if (known.record.extraction.level === 'DETAIL' && record.extraction.level === 'LISTING') return 'IGNORED';

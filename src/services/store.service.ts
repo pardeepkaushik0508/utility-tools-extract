@@ -780,6 +780,26 @@ export class Store {
   // ---- delivery --------------------------------------------------------------------------------
 
   /** Takes the next version to send. Counted as an attempt now, so a crash cannot repeat it forever. */
+  /** Queues the records of these sources that were read in detail, as they are, unless they wait already. */
+  async redeliver(sourceIds: string[]): Promise<number> {
+    const rows = await this.#all<{ id: string; fingerprint: string }>(
+      `SELECT id, fingerprint FROM records WHERE level = 'DETAIL' AND source_id = ANY($1)
+       AND id NOT IN (SELECT record_id FROM deliveries WHERE status = 'PENDING') ORDER BY id`,
+      sourceIds,
+    );
+    if (rows.length)
+      await this.#run(
+        `INSERT INTO deliveries (id, record_id, fingerprint, status, created_at, next_attempt_at)
+         SELECT *, 'PENDING', $4::bigint, $4::bigint
+         FROM unnest($1::uuid[], $2::text[], $3::text[])`,
+        rows.map(() => randomUUID()),
+        rows.map((r) => r.id),
+        rows.map((r) => r.fingerprint),
+        Date.now(),
+      );
+    return rows.length;
+  }
+
   async claimDelivery(leaseMs: number): Promise<Delivery | undefined> {
     return this.#exclusive(async () => {
       const now = Date.now();

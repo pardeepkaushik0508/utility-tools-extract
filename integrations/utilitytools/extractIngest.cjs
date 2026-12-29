@@ -127,6 +127,10 @@ function createIngest({ apiKeys, signingSecrets, store, log = console }) {
   };
   const signed = (problemOfMessage) => [authenticate, express.raw({ type: 'application/json', limit: '1mb', inflate: false }), verify(problemOfMessage)];
 
+  // Raised when stored records should be filed anew: the service then sends its job-news records once more. A header,
+  // because an older service accepts no unknown field.
+  router.use((_req, res, next) => { res.set('X-Extract-Receiver', '2'); next(); });
+
   // Which of these pages the portal has read already, so that the service need not download them. Changes nothing.
   router.post('/known', signed(problemOfLookup), async (_req, res) => {
     const { deliveryId, pages } = res.locals.message;

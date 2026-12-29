@@ -14,12 +14,21 @@ const ESSENTIAL: Partial<Record<Category, (r: Notification) => boolean>> = {
   government_schemes: application,
   exam_notifications: application,
   results: (r) => !!r.importantLinks.result,
-  admit_cards: (r) => !!r.importantLinks.admitCard,
+  // The card itself is often on the exam company's server; then the body's own notice about it counts. Job-news sites
+  // also list "Exam Date" and "Exam City" here: no card is out yet, so the date or its notice is the news.
+  admit_cards: (r) =>
+    !!r.importantLinks.admitCard ||
+    r.importantLinks.other.some(
+      (l) => l.official && /\b(?:admit card|exam (?:date|city))\b/i.test(l.label),
+    ) ||
+    (/\bexam (?:date|city)\b/i.test(r.title) &&
+      !!(r.importantDates.examDate?.date ?? r.importantLinks.notificationPdf)),
   answer_keys: (r) => !!r.importantLinks.answerKey,
   syllabus: (r) => !!r.importantLinks.syllabus,
   corrections: (r) => !!(r.importantDates.correctionEnd?.date ?? r.importantLinks.correction),
   exam_dates: (r) => !!r.importantDates.examDate?.date,
   counselling: (r) => !!r.importantDates.counsellingDate?.date,
+  merit_lists: (r) => !!(r.importantLinks.result ?? r.importantLinks.notificationPdf),
 };
 
 export const isComplete = (r: Notification): boolean =>

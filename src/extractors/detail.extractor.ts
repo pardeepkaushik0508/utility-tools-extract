@@ -33,16 +33,99 @@ const DATE_LABELS: [DateField, RegExp][] = [
   ['notificationRelease', /^date of notification$|^notification(?: release)? date$/],
 ];
 
-/** Applies a "label: value" date statement. Unknown labels are ignored, never approximated. */
-export function applyDateLabel(record: Notification, label: string, value: string): void {
-  const key = english(label)
+const labelKey = (label: string) =>
+  english(label)
     .toLowerCase()
     .replace(/[^a-z ]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  // Sending a printed copy has a later date of its own.
-  if (/\bhard cop|\bprint/.test(key)) return;
-  const field = DATE_LABELS.find(([, re]) => re.test(key))?.[0];
+/** Sending a printed copy has a later date of its own. */
+const exactField = (key: string) =>
+  /\bhard cop|\bprint/.test(key) ? undefined : DATE_LABELS.find(([, re]) => re.test(key))?.[0];
+
+const EVENT_LABELS: [DateField, RegExp][] = [
+  ['examDate', /\bexam(?:ination)? date\b/],
+  ['admitCardDate', /\badmit card\b/],
+  ['answerKeyDate', /\banswer key\b/],
+  ['resultDate', /\bresult\b/],
+];
+/** Dates beside these words are of something else: an exam city, a notice, a refund, the page itself. */
+const OTHER_EVENT =
+  /\b(?:city|notice|objection|refund|status|score ?card|revised|post date|update|late)\b/;
+
+/** The date a label names, also behind the exam's name or stage ("ABC Mains Exam Date"). */
+export function dateFieldOf(label: string): DateField | 'OTHER' | null {
+  const key = labelKey(label);
+  if (OTHER_EVENT.test(key)) return 'OTHER';
+  const exact = exactField(key);
+  if (exact) return exact;
+  const events = EVENT_LABELS.filter(([, re]) => re.test(key));
+  return events.length === 1 ? events[0]![0] : null;
+}
+
+const STAGES: [string, RegExp][] = [
+  ['pre', /\bpre\b|\bprelim\w*|\b(?:stage|tier|phase|cbt)[\s-]*(?:i|1)\b/i],
+  ['mains', /\bmains?\b|\b(?:stage|tier|phase|cbt)[\s-]*(?:ii|2)\b|&\s*ii\b/i],
+  ['third', /\b(?:stage|tier|phase)[\s-]*(?:iii|3)\b/i],
+  ['aptitude', /\bc[ba][ab]t\b/i],
+  ['typing', /\b(?:typing|skill)\b/i],
+  ['physical', /\b(?:pet|pst|physical)\b/i],
+  ['interview', /\binterview\b/i],
+  ['eligibility', /\beligibility (?:result|list)\b/i],
+  ['final', /\bfinal\b/i],
+];
+/** The stages of an exam that a headline or label names. */
+export const stagesOf = (text: string): string[] =>
+  STAGES.filter(([, re]) => re.test(text)).map(([name]) => name);
+
+/** The dates an entry of this section is about; it means the current stage even if it names none. */
+const OWN_DATES: Partial<Record<Notification['category'], DateField[]>> = {
+  admit_cards: ['admitCardDate', 'examDate'],
+  exam_dates: ['examDate'],
+  answer_keys: ['answerKeyDate', 'examDate'],
+  results: ['resultDate'],
+};
+
+/**
+ * A page tells the whole history of a recruitment: the dates of its Pre and of its Mains are two events, not two
+ * versions of one. Returns the statements that are about this record, given what each label names. Its headline
+ * decides; if that names no stage, a date without one does, then the only one there is.
+ */
+export function ofThisStage<T extends { field: DateField; label: string; value: string }>(
+  record: Notification,
+  all: T[],
+): T[] {
+  const own = stagesOf(record.title);
+  const fields = [...new Set(all.map((s) => s.field))];
+  return fields.flatMap((field) => {
+    const stated = all.filter((s) => s.field === field);
+    const plain = stated.filter((s) => !stagesOf(s.label).length);
+    if (own.length) {
+      const same = stated.filter((s) => stagesOf(s.label).some((stage) => own.includes(stage)));
+      return same.length ? same : plain;
+    }
+    if (plain.length) return plain;
+    const days = new Set(stated.map((s) => parseDate(s.value)?.date ?? s.value));
+    return days.size === 1 && OWN_DATES[record.category]?.includes(field) ? stated : [];
+  });
+}
+
+/** Applies a list of "label: value" dates that may belong to several stages. */
+export function applyDates(record: Notification, lines: { label: string; value: string }[]): void {
+  const staged = [];
+  for (const { label, value } of lines) {
+    const field = dateFieldOf(label);
+    if (field === 'OTHER') continue;
+    if (field) staged.push({ field, label, value });
+    else applyDateLabel(record, label, value);
+  }
+  for (const { field, value } of ofThisStage(record, staged)) setDate(record, field, value);
+}
+
+/** Applies a "label: value" date statement. Unknown labels are ignored, never approximated. */
+export function applyDateLabel(record: Notification, label: string, value: string): void {
+  const key = labelKey(label);
+  const field = exactField(key);
   if (field) {
     setDate(record, field, value);
   } else if (/^correction(?: date| window)?$|^edit window$/.test(key)) {
@@ -72,16 +155,26 @@ const FEE_LABELS = [
   ['ph', /^(?:ph|pwd|pwbd|divyang)$/],
 ] as const;
 
+/** What is paid for something else, or paid back, is not the application fee. */
+const OTHER_FEE = /\b(?:refund\w*|correction|late|after)\b/i;
+/** Whom a fee label names; undefined for each group that has no field of its own. */
+export const feeFieldsOf = (label: string) =>
+  OTHER_FEE.test(english(label))
+    ? []
+    : english(label)
+        .toLowerCase()
+        // "General (UR)", "PH (Divyang)": the same group in other words.
+        .replace(/\((?:ur|divyang|pwd|ncl)\)|\bncl\b/g, ' ')
+        .replace(/\b(?:application fees?|for|all|candidates?|category|categories)\b/g, ' ')
+        .split(/[/,&:|]|\band\b/)
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .map((t) => FEE_LABELS.find(([, re]) => re.test(t))?.[0]);
+
 export function applyFee(record: Notification, label: string, value: string): void {
   if (!/\d|nil|no fee|free|exempt/i.test(english(value))) return;
-  const tokens = english(label)
-    .toLowerCase()
-    .replace(/\b(?:for|all|candidates?|category|categories)\b/g, ' ')
-    .split(/[/,&]|\band\b/)
-    .map((t) => t.trim())
-    .filter(Boolean);
-  const fields = tokens.map((t) => FEE_LABELS.find(([, re]) => re.test(t))?.[0]);
-  if (!tokens.length || fields.some((f) => !f)) {
+  const fields = feeFieldsOf(label);
+  if (!fields.length || fields.some((f) => !f)) {
     record.applicationFees.other.push({ label: clean(label), raw: clean(value) });
     addEvidence(record, 'applicationFees.other', `${label}: ${value}`);
   } else {
@@ -139,7 +232,11 @@ export function applyVacancyTable(record: Notification, header: string[], rows: 
   for (const cells of rows) {
     const post = cells[0];
     // A spanning or summary row would shift or double the numbers.
-    if (!post || cells.length !== header.length || /^(?:grand )?total$/i.test(english(post)))
+    if (
+      !post ||
+      cells.length !== header.length ||
+      /^(?:grand )?total(?: posts?| vacanc\w+)?$/i.test(english(post))
+    )
       continue;
     const row: Notification['vacancies'][number] = {
       post,
@@ -174,6 +271,13 @@ const LINK_LABELS: [LinkField, RegExp][] = [
   ['officialWebsite', /official website/],
   ['login', /\blogin\b/],
 ];
+/** The slot a link's label names, or null. "Download Answer Key Notice" is a notice about the key, not the key itself. */
+export function linkFieldOf(label: string): LinkField | null {
+  const key = label.toLowerCase();
+  if (/\bnotice\b|cut ?off/.test(key) || (/exam city/.test(key) && !/admit card/.test(key)))
+    return null;
+  return LINK_LABELS.find(([, re]) => re.test(key))?.[0] ?? null;
+}
 export const ISSUER_WORDS =
   /\b(?:commission|board|bank|court|university|corporation|limited|ministry|department|agency|institute|authority)\b/i;
 const PROMOTION =
@@ -185,11 +289,7 @@ export function applyLinkRow(
   hrefs: (string | undefined)[],
   base: string,
 ): void {
-  const key = label.toLowerCase();
-  // "Download Answer Key Notice" is a notice about the key, not the key itself.
-  const field = /\bnotice\b|cut ?off|exam city/.test(key)
-    ? null
-    : (LINK_LABELS.find(([, re]) => re.test(key))?.[0] ?? null);
+  const field = linkFieldOf(label);
   for (const href of hrefs) {
     const url = resolveUrl(href, base);
     if (url && !PROMOTION.test(new URL(url).hostname)) addLink(record, field, label, url);

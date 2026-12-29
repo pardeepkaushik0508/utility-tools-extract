@@ -2,7 +2,7 @@ import type { CheerioAPI } from 'cheerio';
 import type { Category } from '../config/constants.ts';
 import {
   applyAges,
-  applyDateLabel,
+  applyDates,
   applyFee,
   applyLinkRow,
   applyVacancyTable,
@@ -34,24 +34,29 @@ const SECTIONS: [Category, RegExp][] = [
   ['admissions', /^admissions?$/i],
   ['recruitment', /^(?:outsourcing|offline jobs?)\b/i],
 ];
-const EXAM_STAGE =
-  /\b(?:pre|prelims?|mains?|stage|tier|phase|paper|week|pet|pst|cbt|skill|typing|re|new|old)\b/i;
-
-/** "Result Available" and "BSF Exam Date" become the plain labels the shared reader knows. */
-function plainLabel(label: string): string {
-  const plain = label.replace(/\s+(?:available|declared|status)$/i, '');
-  return /\bexam date$/i.test(plain) && !EXAM_STAGE.test(plain) ? 'Exam Date' : plain;
-}
-
 /** Tables share one big layout table, so they are found by their "Post Name" header row. */
 function readPostTables($: CheerioAPI, record: Notification): void {
   const tables: { header: string[]; rows: string[][] }[] = [];
   let open: (typeof tables)[number] | null = null;
+  let spans: { at: number; text: string; left: number }[] = [];
   for (const tr of $('article').first().find('tr').toArray()) {
-    const cells = $(tr)
-      .children('td, th')
-      .toArray()
-      .map((c) => clean($(c).text()));
+    const own = $(tr).children('td, th').toArray();
+    if (own.length < 2) spans = [];
+    // A cell that reaches over several rows counts in each of them.
+    const cells: string[] = [];
+    const reaching = spans.map((s) => ({ ...s, left: s.left - 1 })).filter((s) => s.left > 0);
+    const covered = () => {
+      for (let s; (s = spans.find((x) => x.at === cells.length));) cells.push(s.text);
+    };
+    for (const c of own) {
+      covered();
+      const text = clean($(c).text());
+      const left = Math.min(Number($(c).attr('rowspan')) || 1, 100) - 1;
+      if (left > 0) reaching.push({ at: cells.length, text, left });
+      cells.push(text);
+    }
+    covered();
+    spans = reaching;
     if (cells.length < 2) open = null;
     else if (/^(?:name of )?post(?: name)?$/i.test(cells[0]!)) {
       tables.push((open = { header: cells.map((c) => c.toLowerCase()), rows: [] }));
@@ -75,8 +80,19 @@ function readPostTables($: CheerioAPI, record: Notification): void {
   }
   // The same posts are listed first with totals and again by category: counting both would double them.
   const byCategory = counts.filter((t) => t.header.some((h) => FEE_COLUMN.test(h)));
-  for (const t of byCategory.length ? byCategory : counts)
-    applyVacancyTable(record, t.header, t.rows);
+  const stated = record.totalVacancies;
+  const read = (byCategory.length ? byCategory : counts).map(({ header, rows }) => {
+    const total = header.findIndex((h) => /total|posts?$|vacanc/.test(h));
+    const count = (row: string[]) => Number(row[total]?.replaceAll(',', '')) || 0;
+    // A first row that holds the whole recruitment is a sum, not a post.
+    const posts =
+      rows.length > 2 && stated ? rows.filter((r) => total < 1 || count(r) !== stated) : rows;
+    const named = posts.filter((r) => !/^(?:grand )?total\b/i.test(r[0] ?? ''));
+    return { header, rows: named, sum: named.reduce((n, r) => n + count(r), 0) };
+  });
+  // One table that adds up to the stated total is complete; others repeat it.
+  const whole = read.find((t) => stated && t.sum === stated);
+  for (const t of whole ? [whole] : read) applyVacancyTable(record, t.header, t.rows);
 }
 
 export const sarkariresultCom: SourceAdapter = {
@@ -128,6 +144,7 @@ export const sarkariresultCom: SourceAdapter = {
   parseDetail($, record) {
     const root = $('article').first();
     const ages: string[] = [];
+    const dates: { label: string; value: string }[] = [];
     let known = 0;
     let heading = '';
     for (const el of root.find('h2, h3, li').toArray()) {
@@ -160,8 +177,7 @@ export const sarkariresultCom: SourceAdapter = {
       if (/^important dates?$/i.test(heading)) {
         known++;
         // Paying late with a penalty is not the fee deadline.
-        if (label && value && !/late fee/i.test(label))
-          applyDateLabel(record, plainLabel(label), value);
+        if (label && value && !/late fee/i.test(label)) dates.push({ label, value });
       } else if (/^application fees?$/i.test(heading)) {
         known++;
         if (label && value && !/^pay/i.test(label)) applyFee(record, label, value);
@@ -172,6 +188,7 @@ export const sarkariresultCom: SourceAdapter = {
         addEvidence(record, 'selectionProcess', text);
       }
     }
+    applyDates(record, dates);
     applyAges(record, ages);
     readPostTables($, record);
 

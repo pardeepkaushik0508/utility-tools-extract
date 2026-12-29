@@ -8,6 +8,13 @@ import {
   type Notification,
 } from '../validators/notification.schema.ts';
 import { parseDate } from './date.extractor.ts';
+import {
+  dateFieldOf,
+  feeFieldsOf,
+  ISSUER_WORDS,
+  linkFieldOf,
+  ofThisStage,
+} from './detail.extractor.ts';
 import { clean, isOfficialUrl, resolveUrl } from './html.ts';
 import {
   addConflict,
@@ -78,6 +85,47 @@ const wholeNumber = (text: string) =>
 const isStated = ({ value, quote }: { value: string; quote: string }, page: string) =>
   !!flat(value) && page.includes(flat(quote)) && flat(quote).includes(flat(value));
 
+/** What the quoted line says beside the value, such as "Mains Exam Date :". */
+const labelOf = ({ value, quote }: { value: string; quote: string }) => {
+  const at = flat(quote).indexOf(flat(value));
+  const line = clean(quote, Infinity);
+  return `${line.slice(0, at)} ${line.slice(at + clean(value, Infinity).length)}`;
+};
+const NUMBER_LABELS: Record<string, RegExp> = {
+  totalVacancies: /\btotal\b/i,
+  minimumAge: /\bminimum age\b/i,
+  maximumAge: /\bmaximum age\b/i,
+};
+
+/**
+ * Whether the page itself names the field beside the value. NAMED: the words printed there are ones the parsers know
+ * for this field, so the page confirms the model. OTHER: they name something else, so the model is wrong.
+ */
+function labelled(field: string, fact: { value: string; quote: string }): 'NAMED' | 'OTHER' | null {
+  const label = labelOf(fact);
+  const [group, name] = field.split('.') as [string, string | undefined];
+  if (group === 'date' || group === 'link') {
+    const read = group === 'date' ? dateFieldOf(label) : linkFieldOf(label);
+    return read === name ? 'NAMED' : read ? 'OTHER' : null;
+  }
+  if (group === 'fee') {
+    const read = feeFieldsOf(label);
+    if (!read.length && /refund|correction|late|after/i.test(label)) return 'OTHER';
+    return read.some((f) => f === name) ? 'NAMED' : null;
+  }
+  if (field in NUMBER_LABELS) return NUMBER_LABELS[field]!.test(label) ? 'NAMED' : null;
+  // A headline names a recruitment, not the ministry or the body behind it.
+  if (field === 'department' || field === 'organization') {
+    const headline = /\b(?:recruitment|exam(?:ination)?|online form|cen|20\d\d)\b/i;
+    if (headline.test(fact.value) || !ISSUER_WORDS.test(fact.value)) return 'OTHER';
+  }
+  if (field === 'examinationName') {
+    if (parseDate(fact.value)?.date) return 'OTHER';
+    return /name of (?:the )?(?:post|exam)/i.test(label) ? 'NAMED' : null;
+  }
+  return null;
+}
+
 /** False when the model gave facts and none of them is in the text: it made them up. */
 export function isGrounded(answer: PageFacts, text: string): boolean {
   const page = flat(text);
@@ -113,11 +161,29 @@ export function applyFacts(record: Notification, answer: PageFacts, text: string
   const hadList = new Set(LIST_FIELDS.filter((f) => record[f].length));
   if (answer.category) record.detectedCategory ??= answer.category;
 
-  for (const { field, value: rawValue, quote, confirmed } of answer.facts) {
+  // The dates of another stage are no other version of this one's.
+  const dated = answer.facts.flatMap((fact) =>
+    fact.field.startsWith('date.')
+      ? [
+          {
+            fact,
+            field: fact.field.slice(5) as (typeof DATE_FIELDS)[number],
+            label: labelOf(fact),
+            value: fact.value,
+          },
+        ]
+      : [],
+  );
+  const thisStage = new Set(ofThisStage(record, dated).map((d) => d.fact));
+
+  for (const fact of answer.facts) {
+    const { field, value: rawValue, quote, confirmed } = fact;
     const value = clean(rawValue);
     const [q, v] = [flat(quote), flat(rawValue)];
     if (!v || !page.includes(q) || !q.includes(v)) continue;
     if (!/\p{L}{2,}/u.test(q.replace(v, ' '))) continue;
+    const named = labelled(field, fact);
+    if (named === 'OTHER' || (field.startsWith('date.') && !thisStage.has(fact))) continue;
 
     const [group, name] = field.split('.') as [string, string | undefined];
     const path =
@@ -134,6 +200,13 @@ export function applyFacts(record: Notification, answer: PageFacts, text: string
           target,
           'Two AI providers independently found this value in the quoted text.',
         );
+      else if (named)
+        addWarning(
+          record,
+          'AI_LABELLED',
+          target,
+          'Found by AI; the words printed beside the value name this field.',
+        );
       else
         addWarning(
           record,
@@ -149,6 +222,8 @@ export function applyFacts(record: Notification, answer: PageFacts, text: string
       const current = record.importantDates[key];
       if (!parsed?.date) continue;
       if (current?.date) {
+        // "20-21 May" is stored as the first and last day of a window: the same words are no disagreement.
+        if (flat(current.raw) === v) continue;
         if (current.date !== parsed.date || current.endDate !== parsed.endDate)
           disagree(current.raw);
       } else if (!current) {
@@ -172,6 +247,8 @@ export function applyFacts(record: Notification, answer: PageFacts, text: string
       const url = resolveUrl(value, record.source.url);
       if (!/^https?:/i.test(value) || !url || !isOfficialUrl(url)) continue;
       if (record.importantLinks[key]) continue;
+      // The page's own reader has seen this link and filed it under what its label says.
+      if (record.importantLinks.other.some((l) => l.url === url)) continue;
       addLink(record, key, quote, url);
       filled();
     } else if (field === 'advertisementNumber') {

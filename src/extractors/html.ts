@@ -50,9 +50,23 @@ export function readTable($: CheerioAPI, table: Parameters<CheerioAPI>[0]) {
   return { header, rows: rows.slice(1) };
 }
 
-const OFFICIAL_SUFFIXES = ['.gov.in', '.nic.in', '.ac.in', '.res.in', '.mil.in'];
+const OFFICIAL_SUFFIXES = [
+  '.gov.in',
+  '.nic.in',
+  '.ac.in',
+  '.res.in',
+  '.mil.in',
+  '.edu.in',
+  '.bank.in',
+  // Public bodies that recruit on a domain of their own: IBPS, SIDBI, two state-owned insurers and a High Court.
+  '.ibps.in',
+  '.sidbi.in',
+  '.uiic.co.in',
+  '.nationalinsurance.nic.co.in',
+  '.allahabadhighcourt.in',
+];
 
-/** These suffixes are registry-restricted to public bodies; anything else is unproven. */
+/** The registry gives the general suffixes to checked institutions only; anything else is unproven. */
 export function isOfficialUrl(url: string): boolean {
   const host = `.${new URL(url).hostname}`;
   return OFFICIAL_SUFFIXES.some((s) => host.endsWith(s));

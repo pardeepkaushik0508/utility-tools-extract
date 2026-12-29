@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type Anthropic from '@anthropic-ai/sdk';
+import { PARSER_VERSION } from '../../src/config/constants.ts';
 import { DAY_MS, type NewJob } from '../../src/services/store.service.ts';
 import { createPool } from '../../src/services/database.ts';
 import { body, fixture, HTML, newDatabase, setup } from '../helpers.ts';
@@ -431,8 +432,8 @@ describe('failures after a download', () => {
       'SELECT status, parser_version FROM pages ORDER BY status',
     );
     expect(saved.rows).toEqual([
-      { status: 'PARSED', parser_version: 1 },
-      { status: 'PARSER_FAILED', parser_version: 1 },
+      { status: 'PARSED', parser_version: PARSER_VERSION },
+      { status: 'PARSER_FAILED', parser_version: PARSER_VERSION },
     ]);
     t.received.length = 0;
     await t.store.releaseSource('sarkariresult-com');
@@ -474,6 +475,64 @@ describe('failures after a download', () => {
     await t.store.releaseSource('sarkariresult-com');
     await t.drain();
     expect(t.received).toEqual(['/2099/fixture-0/']);
+  });
+});
+
+describe('completing what is incomplete', () => {
+  it('a headline that left the homepage is still read, also after a restart, within the limit', async () => {
+    at(T0);
+    const url = newDatabase();
+    const first = start({}, url);
+    first.site.home = home(many(45));
+    expect(await first.discover()).toHaveLength(38); // The homepage and 37 pages.
+    // The next day the site shows other entries, and some of the queue was lost on the way.
+    at(T0 + 25 * HOUR);
+    const second = start({}, url);
+    const waiting = (await second.store.jobs()).filter((j) => j.kind === 'DETAIL');
+    expect(waiting).toHaveLength(8);
+    await second.store.complete(...waiting.slice(0, 3).map((j) => j.key));
+    second.site.home = home(many(5, 100));
+    const paths = await second.discover();
+    expect(paths).toHaveLength(1 + 5 + 8);
+    expect(new Set([...first.received, ...paths]).size).toBe(38 + 13); // No page twice.
+    // News first.
+    expect(paths.slice(1, 6).every((p) => /fixture-10\d/.test(p))).toBe(true);
+    const { data } = body(await second.get('/api/v1/notifications?limit=100'));
+    expect(data).toHaveLength(50);
+    expect(data.every((r: any) => r.extraction.level === 'DETAIL')).toBe(true);
+    expect((await second.stats()).requestBudget.sources['sarkariresult-com'].used).toBe(14);
+  });
+
+  it('a newer parser reads the saved pages of doubtful records again, once and without a request', async () => {
+    at(T0);
+    const t = start();
+    t.site.detail = fixture('sarkariresult-detail.html').replace('1,170 Post', '1,171 Post');
+    t.site.home = home(many(2));
+    await t.discover();
+    const before = await record(t, 'results');
+    expect(before.verification.status).toBe('NEEDS_REVIEW');
+    const delivered = () =>
+      query(t.env.DATABASE_URL, "SELECT id FROM deliveries WHERE status = 'PENDING'");
+    await query(t.env.DATABASE_URL, 'DELETE FROM deliveries');
+
+    // Nothing learned: nothing is sent again.
+    t.received.length = 0;
+    expect(await t.service.rereadSaved()).toBe(2);
+    expect((await delivered()).rows).toHaveLength(0);
+
+    const { gzipSync } = await import('node:zlib');
+    await query(t.env.DATABASE_URL, "UPDATE pages SET body = $1 WHERE key LIKE 'detail|%'", [
+      gzipSync(fixture('sarkariresult-detail.html')),
+    ]);
+    await query(t.env.DATABASE_URL, "DELETE FROM counters WHERE name = 'parserVersion'");
+    const restarted = start({}, t.env.DATABASE_URL);
+    expect(await restarted.service.rereadSaved()).toBe(2);
+    expect(await restarted.service.rereadSaved()).toBe(0);
+    const after = await record(restarted, 'results');
+    expect(after.id).toBe(before.id);
+    expect(after.verification.conflicts).toEqual([]);
+    expect((await delivered()).rows).toHaveLength(2);
+    expect([...t.received, ...restarted.received]).toEqual([]);
   });
 });
 

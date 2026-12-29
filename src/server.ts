@@ -68,9 +68,15 @@ const server = app.listen(env.PORT, env.HOST, (err) => {
     process.exit(1);
   }
   log.info({ operation: 'start', port: env.PORT, nodeEnv: env.NODE_ENV }, 'listening');
-  scheduler.start();
-  aiScheduler.start();
   deliveries.start();
+  service
+    .rereadSaved()
+    .catch((err: unknown) => log.error({ err }, 'saved pages were not read again'))
+    .finally(() => {
+      if (shutdown.signal.aborted) return;
+      scheduler.start();
+      aiScheduler.start();
+    });
 });
 server.headersTimeout = 10_000;
 server.requestTimeout = 15_000;

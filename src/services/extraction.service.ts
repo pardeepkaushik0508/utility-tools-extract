@@ -18,7 +18,7 @@ import { applyFacts, pageText } from '../extractors/facts.extractor.ts';
 import { finalize, todayInIndia } from '../extractors/finalize.ts';
 import { parseMarkup } from '../extractors/html.ts';
 import { applyPdf, pdfText, type PdfText } from '../extractors/pdf.extractor.ts';
-import { sha256, type Draft } from '../extractors/record.ts';
+import { createRecord, sha256, type Draft } from '../extractors/record.ts';
 import { assertAllowedUrl } from '../security/url-guard.ts';
 import { AppError, toAppError } from '../utils/errors.ts';
 import { Limiter } from '../utils/limiter.ts';
@@ -609,12 +609,73 @@ export class ExtractionService {
           new Map(listings.map((l) => [l.listing.id, l.detailUrl])),
         );
         await this.#store.setListingHash(url, hash);
+        if (hasDetailPages) await this.#queueUnread(source, new Set(ids), fetchedAt);
       }
       for (const [kind, n] of Object.entries(kinds))
         await this.#store.count(`discovery.${kind}`, n);
     });
     this.onSaved?.();
     this.#wake();
+  }
+
+  /** A headline that left the list before its page was read is still incomplete: it waits with the backlog. */
+  async #queueUnread(source: SourceConfig, listed: Set<string>, now: number): Promise<void> {
+    const unread = (await this.#store.unreadRecords(source.id)).filter(
+      ({ record: r }) => !listed.has(r.id) && worthReading(r, now, this.#env.HISTORICAL_DISCOVERY),
+    );
+    if (!unread.length) return;
+    const related = await this.#store.relatedRecords(
+      unread.map((u) => u.detailUrl!),
+      unread.flatMap((u) => recruitmentKey(u.record) ?? []),
+    );
+    await this.#store.enqueueAll(
+      unread
+        .filter(({ record: r, detailUrl }) => {
+          const key = recruitmentKey(r);
+          const others = related.filter(
+            (o) =>
+              o.record.id !== r.id && (o.detailUrl === detailUrl || (key && o.matchKey === key)),
+          );
+          return (
+            classifyListing(r, detailUrl, undefined, others, false) !== 'CROSS_SOURCE_DUPLICATE'
+          );
+        })
+        .map(({ record: r }) => ({
+          kind: 'DETAIL' as const,
+          sourceId: source.id,
+          category: r.category,
+          recordId: r.id,
+          reason: 'MISSING_DETAILS' as const,
+          priority: this.#detailPriority(r, undefined, true),
+        })),
+    );
+  }
+
+  /**
+   * Once after a parser learned to read more: reads the saved pages of incomplete and doubtful records again. What
+   * comes out differently is delivered as a new revision. No source and no AI provider is asked.
+   */
+  async rereadSaved(): Promise<number> {
+    const done = await this.#store.counter('parserVersion');
+    if (done >= PARSER_VERSION) return 0;
+    let read = 0;
+    for (const { record } of await this.#store.unsettledRecords()) {
+      const source = SOURCES.find((s) => s.id === record.source.id);
+      if (!source || !ADAPTERS[source.id]) continue;
+      try {
+        const found = await this.#savedDraft(source, record.category, record.id);
+        if (!found) continue;
+        await this.#rebuild(source, found);
+        read++;
+      } catch (err) {
+        if (toAppError(err).code === 'STORAGE_UNAVAILABLE') throw err;
+        this.#log.warn({ err, recordId: record.id }, 'saved page could not be read again');
+      }
+    }
+    await this.#store.count('parserVersion', PARSER_VERSION - done);
+    this.#log.info({ operation: 'reread', records: read }, 'saved pages read again');
+    this.onSaved?.();
+    return read;
   }
 
   // ---- official documents ----------------------------------------------------------------------
@@ -1056,14 +1117,34 @@ export class ExtractionService {
     return true;
   }
 
-  async #savedDraft(source: SourceConfig, job: Job) {
-    const { url, parse, view } = this.#listingPage(source, job.category);
+  async #savedDraft(source: SourceConfig, category: Category, recordId: string) {
+    const { url, parse, view } = this.#listingPage(source, category);
     const saved = await this.#load(url, parse, view);
     const draft = (saved?.value as ParsedListing | undefined)?.drafts.find(
-      (d) => d.record.id === job.recordId,
+      (d) => d.record.id === recordId,
     );
     const listing = draft ? finalize(draft.record, saved!.fetchedAt) : null;
-    return draft && listing ? { draft, listing, fetchedAt: saved!.fetchedAt } : null;
+    if (draft && listing) return { draft, listing, fetchedAt: saved!.fetchedAt };
+    return this.#storedDraft(source, category, recordId);
+  }
+
+  /** The same for an entry that has left the list, from what was stored of it. */
+  async #storedDraft(source: SourceConfig, category: Category, recordId: string) {
+    const stored = await this.#store.record(recordId);
+    if (!stored?.detailUrl || !ADAPTERS[source.id]?.parseDetail) return null;
+    const { record: known, detailUrl } = stored;
+    const record = createRecord(source, category, known.source.listingUrl, detailUrl, known.title);
+    record.id = known.id;
+    if (known.extraction.level === 'LISTING') {
+      record.importantDates = structuredClone(known.importantDates);
+      record.advertisementNumber = known.advertisementNumber;
+      record.recruitmentYear = known.recruitmentYear;
+    }
+    const fetchedAt = Date.parse(known.source.fetchedAt);
+    const listing = finalize(record, fetchedAt);
+    if (!listing) return null;
+    listing.listingFingerprint = known.listingFingerprint;
+    return { draft: { record, detailUrl }, listing, fetchedAt };
   }
 
   /** The best record saved content gives. Parsed again, because a document or AI answer is new. */
@@ -1125,8 +1206,8 @@ export class ExtractionService {
       if (page.staleBecause) throw page.staleBecause;
       return;
     }
-    // Gone from the listing, or closed since it was queued: no longer worth a request.
-    const found = await this.#savedDraft(source, job);
+    // Closed since it was queued: no longer worth a request.
+    const found = await this.#savedDraft(source, job.category, job.recordId!);
     if (!found || found.listing.verification.status === 'EXPIRED') return;
     if (await this.#heldElsewhere(source, job, found)) return;
     if (job.kind === 'PDF') return this.#fetchPdf(source, job, found);
@@ -1198,7 +1279,7 @@ export class ExtractionService {
   /** Works on saved text only. The answers are stored, then the saved content is read with them. */
   async #readWithAi(job: Job): Promise<void> {
     const source = this.getSource(job.sourceId);
-    const found = await this.#savedDraft(source, job);
+    const found = await this.#savedDraft(source, job.category, job.recordId!);
     if (!found) return;
     const { draft, listing } = found;
     const texts: string[] = [];

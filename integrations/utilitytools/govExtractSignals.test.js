@@ -15,6 +15,8 @@ let mongo;
 let server;
 let received = [];
 let broken = false;
+let nextEligibleAt = null;
+let looks = 0;
 
 test.before(async () => {
   mongo = await MongoMemoryServer.create();
@@ -25,6 +27,7 @@ test.before(async () => {
     return req.get('authorization') === `Bearer ${KEY}` ? next() : res.status(401).json({ success: false, error: { code: 'UNAUTHENTICATED' } });
   });
   app.get('/api/v1/sources', (_req, res) => res.json({ success: true, data: [{ id: 'gssc', enabled: true }, { id: 'upsc', enabled: false }] }));
+  app.get('/api/v1/sync/status', (_req, res) => { looks += 1; res.json({ success: true, data: { nextEligibleAt } }); });
   app.post('/api/v1/signals', (req, res) => {
     received.push(req.body);
     res.json({ success: true, data: [] });
@@ -76,4 +79,32 @@ test('does nothing unless configured, and never sends the key without encryption
   await assert.rejects(signals.signal(), /https/);
   process.env.DATA_EXTRACT_URL = local;
   assert.deepEqual(received, []);
+});
+
+test('wakes the service when its next work is due, between ten minutes and an hour apart, and orders nothing', async () => {
+  const now = new Date();
+  const at = (minutes) => new Date(now.getTime() + minutes * 60000);
+  const wake = async (when) => { const next = await signals.wakeWhenDue(when); return next && Math.round((next - when) / 60000); };
+  looks = 0;
+  nextEligibleAt = now.toISOString();
+  assert.deepEqual((await Promise.all([1, 2, 3].map(() => wake(now)))).filter(Boolean), [10]);
+  assert.equal(looks, 1);
+  assert.equal(await wake(at(9)), null);
+  nextEligibleAt = at(40).toISOString();
+  assert.equal(await wake(at(10)), 30);
+  nextEligibleAt = at(900).toISOString();
+  assert.equal(await wake(at(40)), 60);
+  nextEligibleAt = null;
+  assert.equal(await wake(at(100)), 60);
+  broken = true;
+  await assert.rejects(wake(at(160)), /503/);
+  assert.match((await signals.state()).error, /503/);
+  broken = false;
+  assert.equal(await wake(at(170)), null);
+  assert.equal(await wake(at(175)), 60);
+  assert.deepEqual(received, []);
+  assert.equal((await signals.state()).configured, true);
+  delete process.env.DATA_EXTRACT_SERVICE_KEY;
+  assert.equal(await signals.wakeWhenDue(at(999)), null);
+  assert.equal((await signals.state()).configured, false);
 });

@@ -5,6 +5,14 @@ import { addConflict, addWarning, detectCategory, sha256 } from './record.ts';
 
 /** Listings that legitimately mix every kind of notice, so a specific title is not a contradiction. */
 const MIXED: readonly Category[] = ['notifications', 'job_updates', 'exam_notifications'];
+/**
+ * A job-news homepage has few sections and files these under the nearest one. There the title is the better witness;
+ * in an official list, which is made for one kind of notice, it is a contradiction.
+ */
+const NEAREST: Partial<Record<Category, readonly Category[]>> = {
+  admissions: ['counselling', 'scholarships'],
+  latest_jobs: ['corrections'],
+};
 const EXPIRING: readonly Category[] = [
   'latest_jobs',
   'recruitment',
@@ -148,11 +156,20 @@ function missingFields(r: Notification): string[] {
   return missing;
 }
 
-/** Facts only: retrieval time and derived status must not make an unchanged record look updated. */
+/** Facts and open doubts only: retrieval time and expiry must not make an unchanged record look updated. */
 function fingerprintOf(r: Notification): string {
   const { extraction, verification, source, listingFingerprint, fingerprint, ...facts } = r;
-  void [extraction, listingFingerprint, fingerprint];
-  return sha256(JSON.stringify([facts, source.url, source.publishedAt, verification.conflicts]));
+  void [listingFingerprint, fingerprint];
+  const known: unknown[] = [facts, source.url, source.publishedAt, verification.conflicts];
+  // A doubt that arose or was settled is news to the receiver, even if no fact changed.
+  if (extraction.level === 'DETAIL')
+    known.push(
+      verification.warnings
+        .filter(needsReview)
+        .map((w) => `${w.code} ${w.field}`)
+        .sort(),
+    );
+  return sha256(JSON.stringify(known));
 }
 
 /** Official and complete is as far as this service goes; confirming the facts is a person's job. */
@@ -172,7 +189,15 @@ export function finalize(
   r.source.fetchedAt = new Date(fetchedAt).toISOString();
   // Only what the title itself says: AI also guesses a category from the text, where a selection list reads as a recruitment.
   const titled = r.detectedCategory && detectCategory(r.title);
-  if (titled && titled !== r.category && !MIXED.includes(r.category)) {
+  const nearest = r.source.type === 'secondary' && NEAREST[r.category]?.includes(titled!);
+  if (titled && titled !== r.category && nearest) {
+    addWarning(
+      r,
+      'CATEGORY_BY_TITLE',
+      'category',
+      `Listed under ${r.category}; its title names ${titled}.`,
+    );
+  } else if (titled && titled !== r.category && !MIXED.includes(r.category)) {
     addWarning(
       r,
       'CATEGORY_MISMATCH',

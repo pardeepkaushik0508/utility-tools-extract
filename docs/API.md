@@ -205,7 +205,7 @@ All keys are always present. Other fields: `description`, `department`, `examina
 
 **Documents.** `extraction.pdf` is `NONE`, `READ` or `UNREADABLE`. Evidence from a document ends in `#page=<number>`. See [PDF_EXTRACTION.md](PDF_EXTRACTION.md).
 
-**AI.** A field found by AI has an `AI_EXTRACTED` warning naming it and the quoted text in `evidence`. The quote was checked word for word against the saved page.
+**AI.** A field found by AI has an `AI_EXTRACTED` warning naming it and the quoted text in `evidence`. The quote was checked word for word against the saved page. When the words printed beside the value name the field themselves, the warning is `AI_LABELLED` and asks for no review; a value whose words name another field is dropped. `CATEGORY_BY_TITLE` says that a job-news list filed the entry under its nearest section (a correction form under jobs), which is no contradiction. After an update of the parser (`PARSER_VERSION`), saved pages of incomplete and doubtful records are read again once, without a request.
 
 **Fingerprints.** `fingerprint` covers all facts. `listingFingerprint` covers the listing entry alone, so a listing-only run is not mistaken for a change to a detailed record. Store both.
 

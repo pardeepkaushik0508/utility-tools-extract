@@ -19,8 +19,8 @@ Create two different secrets with `npm run generate-secret`. Both applications n
 | `DELIVERY_URL` | `https://utilitytools.in/api/integrations/data-extract`, exactly: no port, query or last slash | – |
 | `DELIVERY_API_KEY` | First secret, at least 32 characters | `DATA_EXTRACT_API_KEY` |
 | `DELIVERY_SIGNING_SECRET` | Second secret, at least 32 characters | `DATA_EXTRACT_SIGNING_SECRET` |
-| `API_KEY` | Already set | `DATA_EXTRACT_SERVICE_KEY`, for signals (optional) |
-| – | – | `DATA_EXTRACT_URL`: the `https://` address of this service, for signals (optional) |
+| `API_KEY` | Already set | `DATA_EXTRACT_SERVICE_KEY`, for signals and to wake a sleeping instance (needed on a host that lets it sleep) |
+| – | – | `DATA_EXTRACT_URL`: the `https://` address of this service, for the same |
 | `CACHE_MAX_ENTRIES` | `600` | – |
 
 - The three `DELIVERY_*` values belong together: with only some of them the service does not start. `API_KEY` and both secrets must all differ.

@@ -67,6 +67,9 @@ export function parseDate(input: string): DateValue | null {
   found.sort((a, b) => a.at - b.at);
   const [first, second] = found;
   if (!first?.date || found.length > 2) return value;
+  // "14, 16, 22 October 2026" is several days, not the last of them.
+  if (/(?<![\d:.])\d{1,2}(?:st|nd|rd|th)?\s*(?:,|&|\band\b)\s*$/i.test(text.slice(0, first.at)))
+    return value;
 
   if (!second) {
     value.date = first.date;

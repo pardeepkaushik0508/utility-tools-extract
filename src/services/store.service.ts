@@ -499,6 +499,25 @@ export class Store {
     );
   }
 
+  /** Records whose saved pages may say more to a newer parser. */
+  async unsettledRecords(): Promise<StoredRecord[]> {
+    const rows = await this.#all<RecordRow>(
+      `SELECT ${RECORD} FROM records
+       WHERE level = 'DETAIL' AND status IN ('NEEDS_REVIEW', 'PARTIAL') ORDER BY id`,
+    );
+    return rows.map(current);
+  }
+
+  /** Headlines of a source whose detail page was never read and is not queued either. */
+  async unreadRecords(sourceId: string): Promise<StoredRecord[]> {
+    const rows = await this.#all<RecordRow>(
+      `SELECT ${RECORD} FROM records WHERE source_id = $1 AND level = 'LISTING'
+       AND detail_url IS NOT NULL AND 'DETAIL|' || id NOT IN (SELECT key FROM jobs) ORDER BY id`,
+      sourceId,
+    );
+    return rows.map(current);
+  }
+
   /** Records what an unchanged listing confirms, without writing the records again. */
   async touchRecords(ids: string[], fetchedAt: number): Promise<void> {
     await this.#run(

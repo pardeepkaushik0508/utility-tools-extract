@@ -7,7 +7,8 @@ const { mongoose } = require('../../db/connection');
 
 const HOUR_MS = 60 * 60 * 1000;
 const RETRY_MS = 15 * 60 * 1000;
-const TIMEOUT_MS = 30 * 1000;
+const TIMEOUT_MS = 55 * 1000; // a sleeping instance takes 15 to 50 seconds to start
+const AWAKE_MS = 10 * 60 * 1000; // hosts put an idle instance to sleep after a quarter of an hour
 
 /** When the next signal is due. In the database, so that servers and restarts share it. */
 const State =
@@ -49,15 +50,18 @@ async function signal({ type = 'WEBHOOK', sourceId } = {}) {
   return ids;
 }
 
-/** Called every minute by the portal's worker. Whoever moves `nextAt` forward sends the signal. */
-async function signalWhenDue(now = new Date()) {
-  const to = config();
-  if (!to) return null;
-  await State.updateOne({ _id: 'signal' }, { $setOnInsert: { nextAt: now } }, { upsert: true }).catch((error) => {
+/** Whoever moves `nextAt` forward does the work: true for one caller only. */
+async function claim(id, now, everyMs) {
+  await State.updateOne({ _id: id }, { $setOnInsert: { nextAt: now } }, { upsert: true }).catch((error) => {
     if (error?.code !== 11000) throw error; // another server created it at the same moment
   });
-  const due = await State.updateOne({ _id: 'signal', nextAt: { $lte: now } }, { $set: { nextAt: new Date(now.getTime() + to.everyMs) } });
-  if (!due.modifiedCount) return null;
+  return Boolean((await State.updateOne({ _id: id, nextAt: { $lte: now } }, { $set: { nextAt: new Date(now.getTime() + everyMs) } })).modifiedCount);
+}
+
+/** Called every minute by the portal's worker. */
+async function signalWhenDue(now = new Date()) {
+  const to = config();
+  if (!to || !(await claim('signal', now, to.everyMs))) return null;
   try {
     const sources = await signal();
     await State.updateOne({ _id: 'signal' }, { $set: { lastAt: now, sources, error: null } });
@@ -68,4 +72,30 @@ async function signalWhenDue(now = new Date()) {
   }
 }
 
-module.exports = { signal, signalWhenDue, state: () => State.findById('signal').lean() };
+/**
+ * Called every minute by the portal's worker. An instance that its host has put to sleep runs no timers, so its queue
+ * stands still until someone calls. This reads its status, and again when it says that its next work is due. It orders
+ * nothing: the service keeps its own hours, limits and pauses.
+ */
+async function wakeWhenDue(now = new Date()) {
+  const to = config();
+  if (!to || !(await claim('wake', now, RETRY_MS))) return null;
+  try {
+    const { nextEligibleAt } = await call(to, '/sync/status');
+    const wait = nextEligibleAt ? new Date(nextEligibleAt) - now : HOUR_MS;
+    const nextAt = new Date(now.getTime() + Math.min(HOUR_MS, Math.max(AWAKE_MS, wait)));
+    await State.updateOne({ _id: 'wake' }, { $set: { lastAt: now, nextAt, error: null } });
+    return nextAt;
+  } catch (error) {
+    await State.updateOne({ _id: 'wake' }, { $set: { error: String(error.message).slice(0, 300) } });
+    throw error;
+  }
+}
+
+/** For the admin panel. Without its address and key the service is never called: `configured` says so. */
+async function state() {
+  const [last, wake] = await Promise.all(['signal', 'wake'].map((id) => State.findById(id).lean()));
+  return { ...last, error: last?.error || wake?.error || null, wokenAt: wake?.lastAt || null, configured: Boolean(process.env.DATA_EXTRACT_URL && process.env.DATA_EXTRACT_SERVICE_KEY) };
+}
+
+module.exports = { signal, signalWhenDue, wakeWhenDue, state };

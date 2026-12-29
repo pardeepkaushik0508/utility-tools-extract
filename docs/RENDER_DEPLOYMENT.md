@@ -6,6 +6,8 @@ Facts about Render were checked against its documentation on 27 December 2026. *
 
 The request budget must survive restarts and deploys. Render's free web service sleeps and keeps no files, and its free database is deleted after 30 days, so both options **cost money**. Check the price Render shows before you apply.
 
+On a sleeping instance the timers stop: jobs that are due stay queued, with the budget unused. UtilityTools wakes it in its active hours, but only when `DATA_EXTRACT_URL` and `DATA_EXTRACT_SERVICE_KEY` are set there. `uptimeSeconds` of a few seconds in `GET /api/v1/statistics` means that your own request woke it.
+
 | | PostgreSQL (what `render.yaml` sets up) | SQLite |
 |---|---|---|
 | Needs | The `0.5c-512mb` web service and a `0.1c-256mb` database | The web service and a 1 GB disk |

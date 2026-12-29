@@ -22,8 +22,11 @@ export const CATEGORIES = [
 ] as const;
 export type Category = (typeof CATEGORIES)[number];
 
-/** Raise it when a parser learns to read more; listings are then processed again even if unchanged. */
-export const PARSER_VERSION = 1;
+/**
+ * Raise it when a parser learns to read more: listings are then processed again even if unchanged, and saved pages
+ * of records that were incomplete or in doubt are read again, without a request.
+ */
+export const PARSER_VERSION = 2;
 
 export const MAX_MARKUP_DEPTH = 200;
 export const MAX_MARKUP_NODES = 100_000;

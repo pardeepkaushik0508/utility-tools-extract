@@ -1,6 +1,6 @@
 # Receiver for UtilityTools
 
-Signals utilitytools-data-extract when to look at its sources, receives its signed records, and puts them into the existing Government Jobs pipeline. With the portal's auto-publish on, complete official records go live by themselves, and those of a job-news site once an admin has switched that source on; the rest waits for an admin. No dependency is added.
+Signals utilitytools-data-extract when to look at its sources, receives its signed records, and puts them into the existing Government Jobs pipeline. With the portal's auto-publish on, complete official records go live by themselves, and those of a job-news site once an admin has switched that source on; the rest waits for an admin. No dependency is added. Details complete the record the portal already has of that page; `extractSignals.cjs` also wakes a sleeping instance.
 
 All of this is already applied in UtilityTools, together with the settings, the admin endpoints and report (`extractReport.js`), and the changes it needs in `pipeline.js` and `aggregate.js`. **Take it from there rather than copying by hand.** The files here are copies of it.
 

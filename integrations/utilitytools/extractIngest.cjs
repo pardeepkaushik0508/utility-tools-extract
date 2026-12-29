@@ -85,7 +85,7 @@ function problemOf(message) {
 
 /**
  * apiKeys, signingSecrets: the current value and, while a secret is being replaced, the previous one.
- * store: { begin(deliveryId, version), apply(message), finish(deliveryId, result), abort(deliveryId), held(pages) }.
+ * store: { begin(deliveryId, version), apply(message), finish(deliveryId, result), abort(deliveryId, error), held(pages) }.
  */
 function createIngest({ apiKeys, signingSecrets, store, log = console }) {
   const keys = apiKeys.filter(Boolean);
@@ -153,7 +153,7 @@ function createIngest({ apiKeys, signingSecrets, store, log = console }) {
         await store.finish(deliveryId, result);
         return res.json({ success: true, deliveryId, result });
       } catch (error) {
-        await store.abort(deliveryId);
+        await store.abort(deliveryId, error.message);
         throw error;
       }
     } catch (error) {

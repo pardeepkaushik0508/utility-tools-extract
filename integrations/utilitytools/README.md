@@ -1,19 +1,19 @@
 # Receiver for UtilityTools
 
-Signals utilitytools-data-extract when to look at its sources, receives its signed records, and puts them into the existing Government Jobs pipeline. With the portal's auto-publish on, complete official records go live by themselves; the rest waits for an admin. No dependency is added.
+Signals utilitytools-data-extract when to look at its sources, receives its signed records, and puts them into the existing Government Jobs pipeline. With the portal's auto-publish on, complete official records go live by themselves, and those of a job-news site once an admin has switched that source on; the rest waits for an admin. No dependency is added.
 
-All of this is already applied on the UtilityTools branch `feature/data-extract-integration`, together with the settings, the admin endpoints and a repair of the date shift in `resolveException`. **Merge that branch rather than copying by hand.** The files here are copies of it.
+All of this is already applied in UtilityTools, together with the settings, the admin endpoints and report (`extractReport.js`), and the changes it needs in `pipeline.js` and `aggregate.js`. **Take it from there rather than copying by hand.** The files here are copies of it.
 
 ## Set up
 
-1. Merge the branch, or copy the files:
+1. The files and where they are:
 
    | File | To |
    |---|---|
    | `extractIngest.cjs`, `extractIngestStore.cjs`, `extractSignals.cjs` | `server/services/govJobs/` |
    | `govExtractIngest.test.js`, `govExtractSignals.test.js` | `tests/api/` |
 
-2. Without the branch: in `server/app.js`, directly **above** `app.use(express.json({ limit: '2mb' }))` (the signature covers the raw bytes):
+2. In `server/app.js`, directly **above** `app.use(express.json({ limit: '2mb' }))` (the signature covers the raw bytes):
 
    ```js
    app.use(
@@ -63,8 +63,9 @@ The worker sends one signal per enabled source every `DATA_EXTRACT_SIGNAL_HOURS`
 All of these must hold:
 
 - **Auto publish** is on, for the portal and for the source.
-- The record comes from an official source and has no conflict.
-- The service calls it complete (`PENDING_VERIFICATION`). For results, answer keys, admit cards and syllabi, a row of the official list with its document is enough.
+- The record has no conflict.
+- It comes from an official source and the service calls it complete (`PENDING_VERIFICATION`). For everything that is no job, admission, scholarship or scheme, a row of the official list with its document is enough, whichever link field carries it.
+- Or it comes from a job-news site that an admin has switched on, the service calls it complete (`EXTRACTED`), and it has an official link. It is shown as reported, not as official.
 - The portal's own publish checks pass, and no exception is open.
 - No admin has rejected, withdrawn or unpublished the post.
 
@@ -82,7 +83,7 @@ Everything else becomes `needs_review` with its reasons, or stays `verified` unt
 | New and unofficial, but the portal has read the same page itself | `DUPLICATE`: no second post, nothing changes |
 | Same version, or a repeated delivery | Nothing changes |
 | Older version, or only a headline after details | `IGNORED` |
-| Conflict, warning status or unofficial source | The post waits as `needs_review`; contradicted fields stay empty |
+| Conflict, warning status, or an unofficial source that is not switched on | The post waits as `needs_review`; contradicted fields stay empty |
 
 Contradicted and tentative values are never written.
 

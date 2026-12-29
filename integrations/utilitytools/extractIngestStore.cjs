@@ -1,7 +1,8 @@
 /**
  * Puts records received by extractIngest.cjs into the Government Jobs pipeline of UtilityTools.
- * Copy to server/services/govJobs/. With the portal's auto-publish on, a complete official record without
- * contradictions goes live by itself; anything else waits as "verified" or "needs_review" for an admin.
+ * With the portal's auto-publish on, a complete official record without contradictions goes live by itself, and so does
+ * a job-news site's once an admin has switched that source on; anything else waits as "verified" or "needs_review". A bare headline from a job-news list is no record yet: it
+ * is kept in GovExtracts only, until its page has been read.
  */
 const { mongoose } = require('../../db/connection');
 const GovPost = require('../../db/models/GovPost');
@@ -10,6 +11,10 @@ const GovSourceDoc = require('../../db/models/GovSourceDoc');
 const pipeline = require('./pipeline');
 const publicCache = require('./publicCache');
 const rules = require('./rules');
+const quality = require('./quality');
+const aggregate = require('./aggregate');
+const { stageOf, EVENT_KINDS } = require('../../../utils/govJobs/lifecycle.cjs');
+const { formatIndianDate } = require('../../../utils/govJobs/taxonomy.cjs');
 
 const INDIA_MS = 330 * 60000;
 const BUSY_MS = 2 * 60000;
@@ -18,7 +23,7 @@ const BUSY_MS = 2 * 60000;
 const Delivery =
   mongoose.models.GovExtractDelivery ||
   mongoose.model('GovExtractDelivery', new mongoose.Schema(
-    { _id: String, version: String, result: String, startedAt: Date, at: { type: Date, expires: 30 * 24 * 3600 } },
+    { _id: String, version: String, result: String, error: String, startedAt: Date, doneAt: Date, at: { type: Date, expires: 30 * 24 * 3600 } },
     { collection: 'GovExtractDeliveries', versionKey: false }
   ));
 /** The last version received of each record: tells what the service said from what an admin changed. */
@@ -39,6 +44,14 @@ const DATES = {
   correctionStart: 'correctionStart', correctionEnd: 'correctionEnd', examDate: 'exam', admitCardDate: 'admitCard',
   answerKeyDate: 'answerKey', resultDate: 'result',
 };
+/** The last day of these counts: "02-08 December" closes on the 8th. */
+const UNTIL = new Set(['applicationEnd', 'feeDeadline', 'correctionEnd']);
+const LINKS = {
+  applyOnline: 'apply', notificationPdf: 'notification', officialWebsite: 'website', result: 'result', admitCard: 'admit-card',
+  answerKey: 'answer-key', syllabus: 'syllabus', correction: 'correction',
+};
+/** Wording and tables: another source's version of these is no contradiction, so they only fill what is empty. */
+const FILL_ONLY = new Set(['tables', 'dateRows', 'documents', 'payment', 'eligibility', 'qualifications', 'links.website', 'links.notification', 'state']);
 const FEES = { general: 'General', obc: 'OBC', ews: 'EWS', sc: 'SC', st: 'ST', female: 'Female', ph: 'PwD' };
 
 /** The record in the portal's own fields. Unknown, tentative and contradicted values are left out. */
@@ -52,9 +65,29 @@ function fieldsOf(record) {
   set('advtNo', record.advertisementNumber, 'advertisementNumber');
   set('year', record.recruitmentYear, 'recruitmentYear');
   set('totalVacancies', record.totalVacancies);
-  set('salary', record.salary);
+  set('salary', record.salary || record.payLevel, record.salary ? 'salary' : 'payLevel');
+  set('state', stateOf(record));
   if (record.selectionProcess.length) set('selectionProcess', record.selectionProcess);
-  if (record.vacancies.length) set('vacancies', record.vacancies.map((v) => ({ post: v.post, count: v.total ?? undefined })));
+  // Each of these is optional: the service leaves out what it did not find, and an older version of it all of them.
+  const asked = listOf(record.qualification).filter((q) => isText(q?.requirement));
+  const askedFor = (post) => asked.find((q) => q.post === post)?.requirement;
+  if (record.vacancies.length) {
+    set('vacancies', record.vacancies.map((v) => ({ post: v.post, count: v.total ?? undefined, qualification: askedFor(v.post) })));
+    const shares = SHARES.filter(([key]) => record.vacancies.some((v) => Number.isInteger(v[key])));
+    if (shares.length) {
+      const rows = record.vacancies.map((v) => [v.post, ...shares.map(([key]) => String(v[key] ?? '–')), String(v.total ?? '–')]);
+      set('tables', [{ type: 'category', columns: ['Post', ...shares.map(([, name]) => name), 'Total'], rows }], 'vacancies');
+    }
+  }
+  if (asked.length) {
+    set('qualifications', rules.detectQualifications(asked.map((q) => q.requirement).join(' ')), 'qualification');
+    const general = asked.filter((q) => !record.vacancies.some((v) => v.post === q.post)).map((q) => (q.post ? `${q.post}: ${q.requirement}` : q.requirement));
+    if (general.length) set('eligibility', general.join(' ').slice(0, 1500), 'qualification');
+  }
+  const documents = listOf(record.requiredDocuments).filter(isText);
+  if (documents.length) set('documents', documents, 'requiredDocuments');
+  const ways = listOf(record.applicationFees.paymentMethods).filter(isText);
+  if (ways.length) set('payment', ways.join(', '), 'applicationFees.paymentMethods');
   const { minimum, maximum, calculationDate, relaxation } = record.ageLimit;
   if (minimum !== null || maximum !== null) {
     set('age', { min: minimum ?? undefined, max: maximum ?? undefined, asOn: calculationDate?.raw, relaxation: relaxation ?? undefined }, 'ageLimit');
@@ -63,15 +96,43 @@ function fieldsOf(record) {
     const fee = record.applicationFees[key];
     return fee && !contested.has(`applicationFees.${key}`) ? [{ category, amount: fee.raw }] : [];
   });
+  // Rows for several categories at once ("General / OBC / EWS") come under their own label.
+  for (const fee of listOf(record.applicationFees.other)) if (isText(fee?.label) && isText(fee.raw)) fees.push({ category: fee.label, amount: fee.raw });
   if (fees.length) fields.fees = fees;
   for (const [from, to] of Object.entries(DATES)) {
     const value = record.importantDates[from];
-    if (value?.date && !value.tentative) set(`dates.${to}`, value.date, `importantDates.${from}`);
+    if (value?.date && !value.tentative) set(`dates.${to}`, (UNTIL.has(from) && value.endDate) || value.date, `importantDates.${from}`);
   }
-  const https = (url) => (url?.startsWith('https://') ? url : null);
-  set('links.apply', https(record.importantLinks.applyOnline), 'importantLinks.applyOnline');
+  // "Before Exam", "10-11 October 2026": what one date cannot say is kept in the source's own words.
+  const said = Object.entries(DATES).flatMap(([from, to]) => {
+    const value = record.importantDates[from];
+    if (!value || contested.has(`importantDates.${from}`) || (value.date && !value.tentative && (UNTIL.has(from) || !value.endDate))) return [];
+    const until = value.endDate && value.endDate !== value.date ? ` to ${formatIndianDate(indiaDay(value.endDate))}` : '';
+    const text = value.date && !value.tentative ? `${formatIndianDate(indiaDay(value.date))}${until}` : `${value.raw.slice(0, 150)}${value.tentative ? ' (tentative)' : ''}`;
+    return [{ key: to, label: from, value: text, ...(value.date ? { order: indiaDay(value.date) } : {}) }];
+  });
+  if (said.length) fields.dateRows = said;
+  const own = Object.entries(LINKS).flatMap(([from, type]) => {
+    const url = record.importantLinks[from];
+    return quality.isOfficialLink(url) && !contested.has(`importantLinks.${from}`) ? [{ type, url }] : [];
+  });
+  const first = (type) => own.find((l) => l.type === type && l.url.startsWith('https://'))?.url;
+  set('links.apply', first('apply'), 'importantLinks.applyOnline');
+  set('links.website', first('website'), 'importantLinks.officialWebsite');
+  const document = documentOf(record);
+  if (document?.startsWith('https://')) set('links.notification', document, 'importantLinks.notificationPdf');
+  if (own.length) {
+    const stage = stageOf(record.title);
+    fields.actionLinks = own.map((l) => ({ ...l, stageLabel: ['apply', 'notification', 'website'].includes(l.type) ? undefined : stage?.label }));
+  }
   return fields;
 }
+const SHARES = [['general', 'UR'], ['obc', 'OBC'], ['ews', 'EWS'], ['sc', 'SC'], ['st', 'ST']];
+const isText = (v) => typeof v === 'string' && v.trim().length > 0;
+const listOf = (v) => (Array.isArray(v) ? v : []);
+const indiaDay = (day) => new Date(`${day}T00:00:00+05:30`);
+/** The state it names, or that its title does; an unknown one is not "all India". */
+const stateOf = ({ state, title, organization }) => rules.detectState(state || '') || rules.detectState(title, organization) || undefined;
 
 const read = (post, path) => path.split('.').reduce((value, key) => value?.[key], post);
 /** Also objects holding nothing, as mongoose returns for a nested field that was never set. */
@@ -89,18 +150,24 @@ const plain = (v) => {
 };
 const equal = (a, b) => JSON.stringify(plain(a)) === JSON.stringify(plain(b));
 
-/** For these the official document is the content, so its row in the official list is already complete. */
-const DOCUMENT = { results: 'result', merit_lists: 'result', answer_keys: 'answerKey', admit_cards: 'admitCard', syllabus: 'syllabus' };
+const isOfficial = (record) => record.verification.evidenceAuthority === 'OFFICIAL';
+const kindOf = ({ category }) => KINDS[category] || 'notice';
 
-/** Complete, official and without contradictions: what the service itself has no more questions about. */
-const isSound = ({ category, importantLinks, verification: v }) =>
-  (v.status === 'PENDING_VERIFICATION' || (v.status === 'DISCOVERED' && !!importantLinks[DOCUMENT[category]])) &&
-  v.evidenceAuthority === 'OFFICIAL' && !v.conflicts.length;
+/**
+ * Complete and without contradictions: what the service itself has no more questions about. An update in an official
+ * list is complete with its document, whichever link field carries that; a job is not, before its notice has been read.
+ */
+function isSound(record) {
+  const { status, conflicts } = record.verification;
+  if (conflicts.length) return false;
+  if (!isOfficial(record)) return status === 'EXTRACTED';
+  return status === 'PENDING_VERIFICATION' || (status === 'DISCOVERED' && EVENT_KINDS.includes(kindOf(record)) && Boolean(documentOf(record)));
+}
 
-/** Whether this record may reach the public without a person, by the settings of the portal. */
-async function mayPublish(record) {
-  if (!isSound(record) || !(await pipeline.getSettings()).autoPublish) return false;
-  return (await GovSource.findById(record.source.id, 'autoPublish').lean())?.autoPublish !== false;
+/** An official source publishes unless an admin switched it off; a job-news site only once an admin switched it on. */
+async function sourceAllows(record) {
+  const state = await GovSource.findById(record.source.id, 'autoPublish').lean();
+  return isOfficial(record) ? state?.autoPublish !== false : state?.autoPublish === true;
 }
 
 /** Many official lists only say "Advertisement No. 6 of 2026"; then the posts and the issuer make the title. */
@@ -121,17 +188,28 @@ function titleOf(record) {
  */
 async function applyFields(postId, record, previous, { automatic, created }) {
   const post = await GovPost.findById(postId).lean();
+  const repaired = await dropFalseOrigin(post, record);
+  // A public headline without details is there to be filled, unless the service itself doubts what it read.
+  const headline = post.titleOnly && record.extraction.level === 'DETAIL' && record.verification.status !== 'NEEDS_REVIEW';
   const before = previous ? fieldsOf(previous) : {};
-  const patch = {};
+  const patch = repaired ? { links: post.links } : {};
   const exceptions = [];
-  for (const [path, value] of Object.entries(fieldsOf(record))) {
+  for (const [path, reported] of Object.entries(fieldsOf(record))) {
     const current = read(post, path);
+    let value = reported;
+    if (path === 'actionLinks') {
+      // New links join the known ones; those the service said before, or the record has, are no news.
+      const known = new Set([...(current || []), ...(before.actionLinks || [])].map((l) => `${l.type} ${l.url}`));
+      if (reported.every((l) => known.has(`${l.type} ${l.url}`))) continue;
+      value = aggregate.mergeActionLinks(current, reported).filter((l) => !rules.linkProblem(l.url)).map(({ type, stageLabel, notice, note, url }) => ({ type, stageLabel, notice, note, url }));
+    }
     if (equal(current, value)) continue;
-    const ours = created || isEmpty(current) || (path in before && equal(current, before[path]));
-    if (!ours || (post.status === 'published' && !automatic)) {
+    const ours = created || isEmpty(current) || path === 'actionLinks' || (path in before && equal(current, before[path]));
+    if (!ours && FILL_ONLY.has(path)) continue;
+    if (!ours || (post.status === 'published' && !automatic && !(headline && isEmpty(current)))) {
       // An admin has already seen this difference if the service said the same last time.
       if (!equal(value, before[path])) {
-        exceptions.push({ field: path, current: JSON.stringify(plain(current)).slice(0, 500), proposed: value, sourceKey: record.source.id, reason: 'data-extract reports another value', at: new Date(), open: true });
+        exceptions.push({ field: path, current: (JSON.stringify(plain(current)) || '').slice(0, 500), proposed: value, sourceKey: record.source.id, reason: 'data-extract reports another value', at: new Date(), open: true });
       }
       continue;
     }
@@ -140,15 +218,36 @@ async function applyFields(postId, record, previous, { automatic, created }) {
     else patch[path] = value;
   }
   if (Object.keys(patch).length) await pipeline.adminUpdatePost(String(postId), patch, 'data-extract');
+  if (headline && Object.keys(patch).length) await GovPost.updateOne({ _id: postId }, { $set: { updatedFromSourceAt: new Date() }, $unset: { titleOnly: 1 } });
   if (exceptions.length) await GovPost.updateOne({ _id: postId }, { $push: { exceptions: { $each: exceptions } } });
   return Object.keys(patch).length + exceptions.length;
 }
 
-/** A document of this notice, or an address that only this record has: the pipeline merges by it. */
-function documentOf({ id, importantLinks: l, source }) {
-  const own = l.notificationPdf || l.result || l.answerKey || l.admitCard || l.syllabus;
-  if (own) return own;
-  return source.url === source.listingUrl ? `${source.listingUrl}#${id}` : source.url;
+/**
+ * Earlier versions gave a job-news site's records that site as their body and official links. Nothing replaced those, so
+ * the record could never go live. Takes them off a record of this source that is not public; true when links changed.
+ */
+async function dropFalseOrigin(post, record) {
+  if (post.primarySource !== record.source.id || post.status === 'published') return false;
+  if (!isOfficial(record) && post.orgKey === record.source.id) {
+    const orgKey = orgKeyOf(record);
+    // An address that was public once stays.
+    await GovPost.updateOne({ _id: post._id }, { $set: { orgKey, ...(post.publishedAt ? {} : { slug: rules.makeSlug(post.title, orgKey, post.dedupeKey) }) } });
+  }
+  const wrong = Object.keys(post.links || {}).filter((name) => post.links[name] && !quality.isOfficialLink(post.links[name]));
+  for (const name of wrong) post.links[name] = undefined;
+  return wrong.length > 0;
+}
+
+/**
+ * The official document of this notice, or null. The list's own address, with or without a mark for this record,
+ * is no document, and neither is a page or a copy on a job-news site. Such a site also links to a body's general
+ * "Results" page, the same for every exam: from there only a file counts.
+ */
+function documentOf(record) {
+  const { notificationPdf, result, answerKey, admitCard, syllabus } = record.importantLinks;
+  const own = [result, answerKey, admitCard, syllabus].filter((url) => isOfficial(record) || /\.pdf($|[?#])/i.test(url || ''));
+  return [notificationPdf, ...own].find(quality.isOfficialLink) || null;
 }
 
 /**
@@ -157,48 +256,99 @@ function documentOf({ id, importantLinks: l, source }) {
  */
 async function distinctTitle(record) {
   const { title, source, id } = record;
-  const kind = KINDS[record.category] || 'notice';
+  const kind = kindOf(record);
   const document = documentOf(record);
   const twin = await GovPost.exists({
-    dedupeKey: rules.dedupeKey({ orgKey: source.id, kind, advtNo: rules.extractAdvtNo(title), title: rules.cleanText(title).slice(0, 300) }),
-    'links.notification': { $ne: document },
+    dedupeKey: rules.dedupeKey({ orgKey: orgKeyOf(record), kind, advtNo: rules.extractAdvtNo(title), title: rules.cleanText(title).slice(0, 300) }),
+    ...(document ? { 'links.notification': { $ne: document } } : {}),
     sources: { $elemMatch: { sourceKey: source.id, externalId: { $ne: id } }, $not: { $elemMatch: { sourceKey: source.id, externalId: id } } },
   });
   if (!twin) return title;
-  const file = decodeURIComponent(document.split(/[?#]/)[0].split('/').pop()).replace(/\.\w+$/, '');
+  const file = !document ? '' : fileName(document);
   const used = new Set(title.toLowerCase().split(/[^\p{L}\p{N}]+/u));
   const words = file.toLowerCase().split(/[^\p{L}]+/u).filter((w) => w.length > 1 && !used.has(w) && w !== 'compressed');
   return `${title.slice(0, 200)} (${words.join(' ').slice(0, 90) || id.slice(-6)})`;
 }
+/** The document's name without its folder and ending; as it stands when its % signs are no encoding. */
+function fileName(url) {
+  const name = url.split(/[?#]/)[0].split('/').pop().replace(/\.\w+$/, '');
+  try {
+    return decodeURIComponent(name);
+  } catch {
+    return name;
+  }
+}
 
-async function review(postId, record) {
-  const { status, evidenceAuthority, warnings, conflicts } = record.verification;
+/** The body's own key, as the portal's other sources name it. A job-news site is not the recruiting body. */
+const orgKeyOf = (record) => (isOfficial(record) ? record.source.id : rules.orgKeyOf(record.organization, record.title));
+
+/** The stored record of this notice that another source reported first, by the same rules as for the portal's own sources. */
+async function reportedBefore(record, not = null) {
+  const title = rules.cleanText(record.title).slice(0, 300);
+  const kind = kindOf(record);
+  const { dates = {}, ...facts } = Object.entries(fieldsOf(record)).reduce((all, [path, value]) => {
+    const [group, key] = path.split('.');
+    return { ...all, [group]: key ? { ...all[group], [key]: group === 'dates' ? indiaDay(value) : value } : value };
+  }, {});
+  const advtNo = rules.extractAdvtNo(title) || facts.advtNo;
+  const orgKey = rules.orgKeyOf(record.organization, title);
+  const candidate = {
+    ...facts, dates, title, kind, orgKey, advtNo, externalId: record.id, year: rules.extractYear(title) || facts.year,
+    links: { ...facts.links, notification: documentOf(record) || undefined }, dedupeKey: rules.dedupeKey({ orgKey, kind, advtNo, title }),
+    sourcePublishedAt: record.source.publishedAt?.date ? indiaDay(record.source.publishedAt.date) : undefined,
+  };
+  const hit = await aggregate.matchOf(candidate, { source: { key: record.source.id }, not, byDocument: isOfficial(record) });
+  // What one list gives as two entries is two items, unless both name the same document.
+  const listedApart = (post) => post && (!candidate.links.notification || post.links?.notification !== candidate.links.notification)
+    && GovPost.exists({ _id: post._id, sources: { $elemMatch: { sourceKey: record.source.id, externalId: { $ne: record.id } } } });
+  return { target: (await listedApart(hit.target)) ? null : hit.target, uncertain: (await listedApart(hit.uncertain)) ? null : hit.uncertain };
+}
+
+async function review(postId, record, allowed) {
+  const { status, warnings, conflicts } = record.verification;
   const problems = [
     ...conflicts.map((c) => `${c.field}: ${c.values.map((v) => v.raw).join(' / ')}`),
     ...warnings.map((w) => `${w.code}: ${w.message}`),
   ].map((p) => p.slice(0, 300)).slice(0, 20);
-  const official = evidenceAuthority === 'OFFICIAL';
+  const official = isOfficial(record);
+  // A record of the portal's own sources keeps its state and its notes: this is one more report of it.
+  if (!(await GovPost.exists({ _id: postId, primarySource: record.source.id }))) return;
   const waiting = { _id: postId, status: { $in: ['verified', 'extraction_pending', 'needs_review'] } };
   // The service has read the details already, so the portal does not fetch them once more.
   await GovPost.updateOne({ _id: postId }, { $set: { flags: problems }, ...(record.extraction.level === 'DETAIL' ? { $unset: { detailsPending: 1 } } : {}) });
-  const missing = status === 'PARTIAL' ? ['the official document does not state every important fact'] : [];
+  const missing = [
+    ...(official || allowed ? [] : ['auto-publish is not switched on for this job-news source']),
+    ...(status === 'PARTIAL' ? ['the official document does not state every important fact'] : []),
+    ...(official ? [] : quality.missingOf(await GovPost.findById(postId).lean()).map((m) => `${quality.HELD}no ${m}`)),
+  ];
   if (status === 'NEEDS_REVIEW' || status === 'PARTIAL' || !official) {
     const reasons = [...problems, ...missing];
     await GovPost.updateOne(waiting, { $set: { status: 'needs_review', problems: reasons.length ? reasons : ['needs an official document'] } });
   }
 }
 
-/** Publishes what is ready. An admin who rejected or withdrew the post has the last word. */
-async function publish(postId, record) {
-  const post = await GovPost.findById(postId).lean();
-  if (!['verified', 'needs_review'].includes(post.status) || post.mergedInto) return;
-  if (post.revisions.some((r) => /^(?:unpublish|reject|withdraw):/.test(r.note))) return;
+/** Public already, merged, or taken down by an admin, who has the last word. */
+const isSettled = (post) => !['verified', 'needs_review'].includes(post.status) || Boolean(post.mergedInto) || post.revisions.some((r) => /^(?:unpublish|reject|withdraw):/.test(r.note));
+
+/** What still keeps this post off the site, and the title it would go live with. Changes nothing. */
+function gate(post, record) {
   const title = titleOf(record);
-  const named = title === record.title || post.title !== rules.cleanText(record.title).slice(0, 300) ? {} : { title, slug: rules.makeSlug(title, record.source.id, post.dedupeKey) };
+  const named = title === record.title || post.title !== rules.cleanText(record.title).slice(0, 300) ? {} : { title, slug: rules.makeSlug(title, post.orgKey, post.dedupeKey) };
   const problems = [
-    ...rules.publishProblems({ ...post, ...named }),
+    ...new Set([...rules.publishProblems({ ...post, ...named }), ...quality.holdReasons({ ...post, ...named })]),
+    ...(isOfficial(record) || quality.officialLinks(post).length ? [] : [`${quality.HELD}no official link`]),
     ...(post.exceptions || []).filter((e) => e.open).map((e) => `open exception: ${e.field}`),
   ];
+  return { named, problems };
+}
+
+/** Publishes what is ready. */
+async function publish(postId, record) {
+  const post = await GovPost.findById(postId).lean();
+  if (isSettled(post)) return;
+  // Another source's record goes by that source's switch too.
+  if (post.primarySource !== record.source.id && (await GovSource.findById(post.primarySource, 'autoPublish').lean())?.autoPublish === false) return;
+  const { named, problems } = gate(post, record);
   if (problems.length) {
     await GovPost.updateOne({ _id: postId }, { $set: { status: 'needs_review', problems } });
     return;
@@ -242,10 +392,19 @@ async function findHeld(pages) {
 }
 const held = async (pages) => [...(await findHeld(pages)).keys()];
 
-/** `detailUrl`: the page of its own, which a record known only from a listing does not name itself. */
-async function apply({ revision, record, detailUrl }) {
+/**
+ * One delivery at a time, and none while the portal's own worker stores a page of the same body: both look for the
+ * record first and create it second. The order of the two is always this one.
+ */
+const apply = (message) => aggregate.oneAtATime('data-extract', () => aggregate.oneAtATime(rules.orgKeyOf(message.record.organization, message.record.title), () => store(message)));
+
+/**
+ * `detailUrl`: the page of its own, which a record known only from a listing does not name itself. `again`: judge the
+ * stored version anew, after a switch or a rule has changed (scripts/gov-extract-remediate.js).
+ */
+async function store({ revision, record, detailUrl }, { again = false } = {}) {
   const known = await Extract.findById(record.id).lean();
-  if (known) {
+  if (known && !again) {
     if (known.fingerprint === record.fingerprint) return 'DUPLICATE';
     // Late, or only a headline where the details are known already.
     if (revision < known.revision) return 'IGNORED';
@@ -254,40 +413,70 @@ async function apply({ revision, record, detailUrl }) {
   const save = (postId) => Extract.updateOne({ _id: record.id }, { $set: { postId, revision, fingerprint: record.fingerprint, record, receivedAt: new Date() } }, { upsert: true });
   let post = known && (await GovPost.findById(known.postId, '_id').lean());
   // An unofficial copy of a page the portal has read itself: no second post, and nothing new to say.
-  if (!post && record.verification.evidenceAuthority !== 'OFFICIAL') {
+  if (!post && !isOfficial(record)) {
     const postId = (await findHeld([{ id: record.id, url: detailUrl || record.source.url, category: record.category }])).get(record.id);
     if (postId) {
       await save(postId);
       return 'DUPLICATE';
     }
+    // Discovered, not extracted: a headline on a job-news list. It becomes a record when its page is delivered.
+    if (record.extraction.level === 'LISTING') {
+      await save(null);
+      return known ? 'UPDATED' : 'CREATED';
+    }
   }
   let created = false;
+  let doubt = null;
+  if (!post) {
+    const { target, uncertain } = await reportedBefore(record);
+    if (target) {
+      const ref = { sourceKey: record.source.id, externalId: record.id, url: detailUrl || record.source.url, official: isOfficial(record), seenAt: new Date() };
+      await GovPost.updateOne({ _id: target._id, sources: { $not: { $elemMatch: { sourceKey: ref.sourceKey, externalId: ref.externalId } } } }, { $push: { sources: ref }, $set: { lastCheckedAt: new Date() } });
+      // Facts of a scholarship come from its official page only.
+      if (target.scholarship) {
+        await save(target._id);
+        return 'DUPLICATE';
+      }
+      post = target;
+    } else doubt = uncertain;
+  }
   if (!post) {
     const { source } = record;
-    const official = record.verification.evidenceAuthority === 'OFFICIAL';
+    const official = isOfficial(record);
     const outcome = await pipeline.ingest(
-      { key: source.id, name: source.hostname, organization: record.organization || undefined, state: record.state?.toLowerCase().replace(/\s+/g, '-') || 'all-india', website: `https://${source.hostname}` },
+      { key: source.id, orgKey: orgKeyOf(record), official, name: source.hostname, organization: record.organization || undefined, state: stateOf(record), website: official ? `https://${source.hostname}` : undefined },
       {
         externalId: record.id,
         title: await distinctTitle(record),
-        kind: KINDS[record.category] || 'notice',
+        kind: kindOf(record),
         publishedAt: source.publishedAt?.date ? new Date(source.publishedAt.date) : undefined,
-        documentUrl: documentOf(record),
-        pageUrl: source.url,
+        documentUrl: documentOf(record) || undefined,
+        pageUrl: detailUrl || source.url,
       },
-      { autoPublish: false }
+      { autoPublish: false, byNotice: official } // reportedBefore has compared the notice, which several stages may share
     );
-    created = outcome === 'created';
     const ref = { 'sources.sourceKey': source.id, 'sources.externalId': record.id };
-    post = await GovPost.findOne(ref, '_id').lean();
+    post = await GovPost.findOne(ref, 'status sources primarySource').lean();
     if (!post) throw new Error('the pipeline stored no post');
-    if (!official) {
-      await GovPost.updateOne(ref, { $set: { 'sources.$.official': false, ...(created ? { verification: { level: 'source', method: `reported by ${source.hostname}`, checkedAt: new Date() } } : {}) } });
-    }
+    // Also when an earlier attempt at this delivery broke off after storing the post: it holds only the headline.
+    created = outcome === 'created' || (!known && post.status !== 'published' && post.primarySource === source.id && post.sources[0].externalId === record.id);
+  } else if (known?.record.extraction.level === 'LISTING' && record.extraction.level === 'DETAIL') {
+    // Its headline alone could not be compared by facts.
+    const { target, uncertain } = await reportedBefore(record, post._id);
+    doubt = target || uncertain;
   }
-  const automatic = await mayPublish(record);
+  // Similar, but nothing proves it: an admin decides, and until then it stays off the site. Asked once only.
+  if (doubt) {
+    const proposed = String(doubt._id);
+    await GovPost.updateOne(
+      { _id: post._id, status: { $ne: 'published' }, exceptions: { $not: { $elemMatch: { field: 'duplicate', proposed } } } },
+      { $push: { exceptions: { field: 'duplicate', current: '', proposed, sourceKey: record.source.id, reason: `may be the same as "${doubt.title}"`, at: new Date(), open: true } } }
+    );
+  }
+  const allowed = await sourceAllows(record);
+  const automatic = allowed && isSound(record) && (await pipeline.getSettings()).autoPublish;
   const changes = await applyFields(post._id, record, known?.record, { automatic, created });
-  await review(post._id, record);
+  await review(post._id, record, allowed);
   if (automatic) await publish(post._id, record);
   publicCache.expire();
   await save(post._id);
@@ -316,7 +505,8 @@ async function begin(id, version) {
   return { state: taken.modifiedCount ? 'new' : 'busy' };
 }
 
-const finish = (id, result) => Delivery.updateOne({ _id: id }, { $set: { result } });
-const abort = (id) => Delivery.deleteOne({ _id: id, result: null });
+const finish = (id, result) => Delivery.updateOne({ _id: id }, { $set: { result, doneAt: new Date() }, $unset: { error: 1 } });
+/** Kept with its error for the admin panel, and free at once for the next attempt. */
+const abort = (id, error) => Delivery.updateOne({ _id: id, result: null }, { $set: { startedAt: new Date(0), error: String(error || 'unknown').slice(0, 300) } });
 
-module.exports = { begin, apply, finish, abort, held, fieldsOf, titleOf };
+module.exports = { sourceAllows, isSound, isOfficial, isSettled, dropFalseOrigin, gate, reportedBefore, store, Extract, Delivery, begin, apply, finish, abort, held, fieldsOf, titleOf, isEmpty };

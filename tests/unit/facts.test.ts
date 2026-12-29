@@ -8,7 +8,7 @@ import {
 } from '../../src/extractors/facts.extractor.ts';
 import { finalize } from '../../src/extractors/finalize.ts';
 import { parseMarkup } from '../../src/extractors/html.ts';
-import { createRecord, setDate, setFee } from '../../src/extractors/record.ts';
+import { addLink, createRecord, setDate, setFee } from '../../src/extractors/record.ts';
 
 const upsc = SOURCES.find((s) => s.id === 'upsc')!;
 const URL_ = 'https://www.upsc.gov.in/active-examinations/x/';
@@ -34,6 +34,19 @@ const apply = (r: ReturnType<typeof record>, ...facts: PageFacts['facts']) => {
 };
 
 describe('facts pointed out by a model', () => {
+  it('do not overrule the list a notice stands in', () => {
+    const list = createRecord(upsc, 'merit_lists', URL_, 'k', 'Selection list - Lineman');
+    addLink(list, 'notificationPdf', 'List', 'https://www.upsc.gov.in/uploads/2099/01/list.pdf');
+    list.extraction.level = 'DETAIL';
+    list.listingFingerprint = 'a'.repeat(64);
+    apply(list);
+    expect(list.detectedCategory).toBe('recruitment');
+    expect(finalize(list, 0)!.verification).toMatchObject({
+      status: 'PENDING_VERIFICATION',
+      warnings: [],
+    });
+  });
+
   it('are read by code from the quoted text, for every kind of field', () => {
     const r = apply(
       record(),

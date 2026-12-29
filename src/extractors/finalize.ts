@@ -1,7 +1,7 @@
 import { notificationSchema, type Notification } from '../validators/notification.schema.ts';
 import type { Category } from '../config/constants.ts';
 import { isComplete } from '../services/coverage.ts';
-import { addConflict, addWarning, sha256 } from './record.ts';
+import { addConflict, addWarning, detectCategory, sha256 } from './record.ts';
 
 /** Listings that legitimately mix every kind of notice, so a specific title is not a contradiction. */
 const MIXED: readonly Category[] = ['notifications', 'job_updates', 'exam_notifications'];
@@ -27,6 +27,13 @@ const REVIEW_CODES = new Set([
   'TABLE_INCOMPLETE',
   'AGE_ORDER',
 ]);
+
+/** "Before exam", "Notified soon": for these the wording is the news, and UtilityTools shows it as it stands. */
+const ANNOUNCED = new Set(
+  ['examDate', 'admitCardDate', 'answerKeyDate', 'resultDate'].map((d) => `importantDates.${d}`),
+);
+const needsReview = ({ code, field }: { code: string; field: string }) =>
+  REVIEW_CODES.has(code) && !(code === 'DATE_UNPARSED' && ANNOUNCED.has(field));
 
 export const todayInIndia = (now: number) =>
   new Date(now + 5.5 * 3600_000).toISOString().slice(0, 10);
@@ -163,12 +170,14 @@ export function finalize(
 ): Notification | null {
   const r = structuredClone(input);
   r.source.fetchedAt = new Date(fetchedAt).toISOString();
-  if (r.detectedCategory && r.detectedCategory !== r.category && !MIXED.includes(r.category)) {
+  // Only what the title itself says: AI also guesses a category from the text, where a selection list reads as a recruitment.
+  const titled = r.detectedCategory && detectCategory(r.title);
+  if (titled && titled !== r.category && !MIXED.includes(r.category)) {
     addWarning(
       r,
       'CATEGORY_MISMATCH',
       'category',
-      `Listed under ${r.category}, but the title reads as ${r.detectedCategory}.`,
+      `Listed under ${r.category}, but the title reads as ${titled}.`,
     );
   }
   checkDates(r);
@@ -180,7 +189,7 @@ export function finalize(
 
   const end = r.importantDates.applicationEnd;
   const { warnings, conflicts } = r.verification;
-  if (conflicts.length || warnings.some((w) => REVIEW_CODES.has(w.code))) {
+  if (conflicts.length || warnings.some(needsReview)) {
     r.verification.status = 'NEEDS_REVIEW';
   } else if (
     EXPIRING.includes(r.category) &&

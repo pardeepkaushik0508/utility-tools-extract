@@ -39,6 +39,16 @@ describe('record rules', () => {
     });
   });
 
+  it('asks for a check of an unclear deadline, not of "Before exam"', () => {
+    const r = record();
+    setDate(r, 'admitCardDate', 'Before Exam');
+    const announced = finalize(r, 0)!.verification;
+    expect(announced.warnings[0]!.code).toBe('DATE_UNPARSED');
+    expect(announced.status).toBe('DISCOVERED');
+    setDate(r, 'applicationEnd', 'As per schedule');
+    expect(finalize(r, 0)!.verification.status).toBe('NEEDS_REVIEW');
+  });
+
   it('keeps every value once a field is in conflict', () => {
     const r = record();
     for (const raw of ['1 May 2099', '2 May 2099', '1 May 2099', '3 May 2099'])

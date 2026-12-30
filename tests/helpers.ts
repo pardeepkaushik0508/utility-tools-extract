@@ -78,6 +78,7 @@ export function setup(overrides: Record<string, string> = {}, ai?: Anthropic, ai
     DISABLED_SOURCES: 'gssc',
     AUTO_REFRESH: 'false',
     OPERATING_HOURS: '0-24',
+    BACKLOG_PACING: 'false',
     ...overrides,
   });
   const agent = new MockAgent();

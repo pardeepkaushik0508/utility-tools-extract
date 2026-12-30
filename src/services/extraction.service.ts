@@ -5,6 +5,7 @@ import {
   CATEGORY_PRIORITY,
   DEADLINE_WINDOW_DAYS,
   DETAIL_TTL_MS,
+  LISTING_PRIORITY,
   MAX_LISTING_ITEMS,
   MAX_NOTICE_AGE_DAYS,
   MAX_STALE_MS,
@@ -170,6 +171,8 @@ export class ExtractionService {
   readonly #unsaved = new Map<string, { result: FetchResult; fetchedAt: number }>();
   readonly #global: Limiter;
   readonly #startedAt = Date.now();
+  /** Until then no AI provider takes any text, so no queued one is tried. */
+  #aiPausedUntil = 0;
   readonly #stats = {
     cacheHits: 0,
     cacheMisses: 0,
@@ -998,7 +1001,7 @@ export class ExtractionService {
         category,
         recordId: null,
         reason: req.type,
-        priority: CATEGORY_PRIORITY[category],
+        priority: LISTING_PRIORITY,
         notBefore,
       });
       queued.push({ category, alreadyQueued: !added, notBefore: iso(notBefore) });
@@ -1079,7 +1082,7 @@ export class ExtractionService {
           category,
           recordId: null,
           reason: 'SCHEDULED_REFRESH',
-          priority: CATEGORY_PRIORITY[category],
+          priority: LISTING_PRIORITY,
         });
     }
     return next;
@@ -1093,6 +1096,20 @@ export class ExtractionService {
     return now < midnight + to * HOUR_MS ? now : midnight + DAY_MS + from * HOUR_MS;
   }
 
+  /**
+   * When a source may next be asked for old gaps. Its budget for them opens evenly over the operating hours, or one
+   * morning's backlog would take all of it and nothing new could be looked for until the next day. Time asleep is caught up.
+   */
+  #backlogAt(budget: { indiaDay: { consumed: number } } | undefined, now: number): number {
+    if (!this.#env.BACKLOG_PACING) return now;
+    const [from, to] = this.#env.OPERATING_HOURS;
+    const midnight = Date.parse(`${todayInIndia(now)}T00:00:00+05:30`);
+    const share =
+      (budget?.indiaDay.consumed ?? 0) /
+      (this.#env.MAX_REQUESTS_PER_24_HOURS - this.#env.RESERVED_REQUESTS);
+    return midnight + (from + (to - from) * share) * HOUR_MS;
+  }
+
   /** Runs the most urgent eligible job. False when nothing may run now. */
   async runNextJob(lane: 'SOURCES' | 'AI' | 'ALL' = 'ALL'): Promise<boolean> {
     if (lane !== 'AI') {
@@ -1100,10 +1117,13 @@ export class ExtractionService {
       await this.#queueRefreshes();
     }
     const now = Date.now();
+    const mayFetch = lane !== 'AI' && this.#opensAt(now) <= now;
+    const budgets = await this.#store.budgets(mayFetch ? SOURCES.map((s) => s.id) : []);
     const job = await this.#store.claim(
       JOB_LEASE_MS,
-      lane !== 'SOURCES' && this.#ai.state === 'READY',
-      lane !== 'AI' && this.#opensAt(now) <= now,
+      lane !== 'SOURCES' && this.#ai.state === 'READY' && this.#aiPausedUntil <= now,
+      mayFetch,
+      [...budgets].filter(([, b]) => this.#backlogAt(b, now) > now).map(([id]) => id),
     );
     if (!job) return false;
     try {
@@ -1319,8 +1339,10 @@ export class ExtractionService {
     const minutes = (n: number) => n * 60_000;
     let attempts = job.attempts;
     let wait: number;
-    if (raw instanceof AiUnavailable) wait = Math.max(raw.retryAt - Date.now(), minutes(1));
-    else if (['SOURCE_ACCESS_DENIED', 'SOURCE_DISABLED'].includes(err.code))
+    if (raw instanceof AiUnavailable) {
+      wait = Math.max(raw.retryAt - Date.now(), 5000);
+      if (raw.anyText) this.#aiPausedUntil = Date.now() + wait;
+    } else if (['SOURCE_ACCESS_DENIED', 'SOURCE_DISABLED'].includes(err.code))
       wait = DAY_MS; // Only looks at local state then; a suspended source is not contacted.
     else if (
       [
@@ -1365,7 +1387,8 @@ export class ExtractionService {
     // First, because they can add jobs.
     const deadline = lane === 'AI' ? null : await this.#queueDeadlineChecks();
     const refresh = lane === 'AI' ? null : await this.#queueRefreshes();
-    const opens = this.#opensAt(Date.now());
+    const now = Date.now();
+    const opens = this.#opensAt(now);
     const jobs = await this.#store.jobs();
     const budgets = await this.#store.budgets(jobs.map((j) => j.sourceId));
     const times = jobs
@@ -1373,10 +1396,12 @@ export class ExtractionService {
         j.kind === 'AI' ? lane !== 'SOURCES' && this.#ai.state === 'READY' : lane !== 'AI',
       )
       .map((j) => {
-        if (j.kind === 'AI') return j.notBefore;
-        const { nextRequestAt, nextUrgentRequestAt } = budgets.get(j.sourceId)!;
-        const free = URGENT_REASONS.includes(j.reason) ? nextUrgentRequestAt : nextRequestAt;
-        return Math.max(j.notBefore, free, opens);
+        if (j.kind === 'AI') return Math.max(j.notBefore, this.#aiPausedUntil);
+        const budget = budgets.get(j.sourceId)!;
+        const urgent = URGENT_REASONS.includes(j.reason);
+        const free = urgent ? budget.nextUrgentRequestAt : budget.nextRequestAt;
+        const paced = j.priority >= BACKLOG_PRIORITY ? this.#backlogAt(budget, now) : 0;
+        return Math.max(j.notBefore, free, opens, paced);
       });
     if (deadline !== null) times.push(deadline);
     if (refresh !== null) times.push(refresh);
@@ -1648,12 +1673,19 @@ export class ExtractionService {
     };
   }
 
-  async #synchronization(jobs: Job[], lastSuccessAt: (string | null)[]) {
+  async #synchronization(queued: Job[], lastSuccessAt: (string | null)[]) {
     const next = await this.nextWorkAt();
+    // What waits for a source that is switched off is kept, but is no work to come.
+    const jobs = queued.filter((j) => isEnabled(this.getSource(j.sourceId), this.#env));
     const count = (test: (j: Job) => boolean) => jobs.filter(test).length;
     return {
       nextEligibleAt: next === null ? null : iso(next),
-      lastSuccessfulAt: lastSuccessAt.sort().at(-1) ?? null,
+      // Sources never contacted have none; sorted as text, "null" would come out as the latest.
+      lastSuccessfulAt:
+        lastSuccessAt
+          .filter((at) => at !== null)
+          .sort()
+          .at(-1) ?? null,
       queuedListings: count((j) => j.kind === 'LISTING'),
       missingDetailPages: count((j) => j.kind === 'DETAIL' && j.reason === 'MISSING_DETAILS'),
       pendingDocuments: count((j) => j.kind === 'PDF'),

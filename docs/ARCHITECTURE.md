@@ -31,7 +31,11 @@ record saved ─(same transaction)→ delivery queue → second Scheduler → si
 
 **The budget is a ledger.** Each request, redirect and retry inserts a row in an exclusive transaction before it is sent. The limit counts a source's rows younger than 24 hours, so nothing resets at midnight or on restart, all servers on one database share it, and a source that has used its budget does not hold up the others. If the store fails, no request is sent. AI calls go to the AI providers, not to a source, and are counted separately.
 
-**Priorities age.** Order: close deadline (within 3 days), new admit cards and results, new jobs, corrections, answer keys, admissions, other categories. The backlog, which is whatever a listing held at the first look and what has waited since an earlier one, always comes after all of these, unless its deadline is close. Notices of past years are not queued unless `HISTORICAL_DISCOVERY=true`. Every day of waiting is worth one level, so nothing waits for ever. A job is leased while it runs and returns by itself if the process dies.
+**Priorities age.** Order: listings, because they show what is new and which known pages did not change, close deadline (within 3 days), new admit cards and results, new jobs, corrections, answer keys, admissions, other categories. The backlog, which is whatever a listing held at the first look and what has waited since an earlier one, always comes after all of these, unless its deadline is close. Notices of past years are not queued unless `HISTORICAL_DISCOVERY=true`. Every day of waiting is worth one level, so nothing waits for ever. A job is leased while it runs and returns by itself if the process dies.
+
+**The backlog is paced.** Requests for old gaps open evenly over the operating hours: about one every half hour with 38 requests and 04:00-23:00. Before this the whole budget went in the first minutes of the morning, and as it is a rolling limit, no listing could be looked at again until the next day. Time the service was asleep is caught up, news and deadlines are never paced, and the limit itself is unchanged. `BACKLOG_PACING=false` turns it off.
+
+**A busy AI provider pauses the AI queue, not each text.** When no provider takes any text, the queue waits until the first one does again.
 
 **Incremental.** Listings are refreshed after `CACHE_TTL_SECONDS` when someone asks, conditionally where the source supports it. A detail page is fetched again only when its listing entry changes, a deadline within 3 days has not been checked for a day, or after 7 days.
 

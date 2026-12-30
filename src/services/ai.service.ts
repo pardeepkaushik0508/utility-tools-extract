@@ -40,9 +40,12 @@ export type AiState = 'READY' | 'OFF' | 'NO_API_KEY';
 /** No provider can be asked now. That is not the text's fault, so it costs the text no attempt. */
 export class AiUnavailable extends Error {
   readonly retryAt: number;
-  constructor(retryAt: number) {
+  /** True when no other text would be taken either. */
+  readonly anyText: boolean;
+  constructor(retryAt: number, anyText: boolean) {
     super('No AI provider is available now');
     this.retryAt = retryAt;
+    this.anyText = anyText;
   }
 }
 
@@ -130,7 +133,8 @@ export class AiService {
     }
     const [first, second] = answers;
     if (!first) {
-      if (retries.length) throw new AiUnavailable(Math.min(...retries));
+      if (retries.length)
+        throw new AiUnavailable(Math.min(...retries), retries.length === this.#providers.length);
       throw new Error(`AI returned no usable output (${last?.kind})`);
     }
     // shortcut: a second provider that is paused right now is not waited for, so the facts stay

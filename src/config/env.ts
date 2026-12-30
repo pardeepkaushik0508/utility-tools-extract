@@ -154,6 +154,8 @@ const schema = z
       .default('4-23')
       .transform((v) => v.split('-').map(Number) as [number, number])
       .refine(([from, to]) => from < to && to <= 24, 'must be two hours in order, up to 24'),
+    // Spreads requests for old gaps over the operating hours, so that news finds budget all day.
+    BACKLOG_PACING: bool(true),
     // Switches single sources off, whatever their permission.
     DISABLED_SOURCES: idList(
       SOURCES.map((s) => s.id),

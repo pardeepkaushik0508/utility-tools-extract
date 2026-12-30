@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type Anthropic from '@anthropic-ai/sdk';
+import Anthropic from '@anthropic-ai/sdk';
 import { PARSER_VERSION } from '../../src/config/constants.ts';
 import { DAY_MS, type NewJob } from '../../src/services/store.service.ts';
 import { createPool } from '../../src/services/database.ts';
@@ -581,6 +581,121 @@ describe('a receiver that files records better', () => {
     expect(await deliver()).toEqual(Array(5).fill('DETAIL'));
     expect(await deliver()).toEqual([]);
     expect(t.received).toHaveLength(6);
+  });
+});
+
+describe('a day in production', () => {
+  const FOUR = Date.parse('2098-12-25T04:00:00+05:30');
+  const DAY = { BACKLOG_PACING: 'true', AUTO_REFRESH: 'true', OPERATING_HOURS: '4-23' };
+
+  it('finds and reads news all day while the backlog takes what is left, across restarts', async () => {
+    const database = newDatabase();
+    let t = start(DAY, database);
+    let listed = many(90);
+    t.site.home = home(listed);
+    const all: { hour: number; path: string }[] = [];
+    // Woken every half hour, as UtilityTools does; every fourth time in a new process.
+    const run = async (from: number, hours: number) => {
+      for (let i = 0; i <= hours * 2; i++) {
+        at(from + (i * HOUR) / 2);
+        if (i % 4 === 3) {
+          const { home: page } = t.site;
+          await t.store.close();
+          t = start(DAY, database);
+          t.site.home = page;
+        }
+        t.received.length = 0;
+        await t.drain();
+        all.push(...t.received.map((path) => ({ hour: i / 2, path })));
+      }
+    };
+    const news = (n: number) => {
+      listed = merge(listed, many(3, n));
+      t.site.home = home(listed);
+    };
+    await run(FOUR, 5);
+    expect(all[0]!.path).toBe('/');
+    // Not the whole day's budget in the first minutes.
+    expect(all.length).toBeLessThan(15);
+    news(1000);
+    await run(FOUR + 5.5 * HOUR, 5);
+    news(2000);
+    await run(FOUR + 11 * HOUR, 7.5);
+
+    const paths = all.map((r) => r.path);
+    expect(paths.filter((path) => path === '/')).toHaveLength(4);
+    for (const n of [1000, 1001, 1002, 2000, 2001, 2002])
+      expect(paths).toContain(`/2099/fixture-${n}/`);
+    // Everything is used, nothing beyond it, and no page twice.
+    expect(all).toHaveLength(38);
+    const details = paths.filter((path) => path !== '/');
+    expect(new Set(details).size).toBe(details.length);
+
+    // At night nothing is sent, and the next morning begins with the homepage again.
+    t.received.length = 0;
+    at(FOUR + 21 * HOUR);
+    await t.drain();
+    expect(t.received).toEqual([]);
+    expect(await t.service.nextWorkAt('SOURCES')).toBeGreaterThanOrEqual(FOUR + 24 * HOUR);
+    at(FOUR + 24.5 * HOUR);
+    await t.drain();
+    expect(t.received[0]).toBe('/');
+  });
+
+  it('catches up after sleeping, and says when the backlog may go on', async () => {
+    at(FOUR + 9.5 * HOUR); // Half of the operating hours have passed.
+    const t = start(DAY);
+    t.site.home = home(many(60));
+    await t.drain();
+    expect(t.received).toHaveLength(20);
+    const next = (await t.service.nextWorkAt('SOURCES'))!;
+    expect(next).toBe(FOUR + 10 * HOUR);
+    at(next);
+    await t.drain();
+    expect(t.received).toHaveLength(21);
+  });
+
+  it('reports the last success although other sources were never contacted', async () => {
+    at(FOUR);
+    const t = start();
+    t.site.home = home(many(1));
+    await t.discover();
+    await t.store.enqueue({
+      kind: 'LISTING',
+      sourceId: 'gssc',
+      category: 'results',
+      recordId: null,
+      reason: 'SCHEDULED_REFRESH',
+      priority: 2,
+    });
+    const { data } = body(await t.get('/api/v1/sync/status'));
+    expect(data.lastSuccessfulAt).toBe(new Date(FOUR).toISOString());
+    // Kept, but not work to come: that source is switched off.
+    expect(data.queuedListings).toBe(0);
+    expect((await t.store.jobs()).map((j) => j.sourceId)).toEqual(['gssc']);
+  });
+
+  it('asks a rate-limited AI provider once, not for every queued text', async () => {
+    at(FOUR);
+    const parse = vi.fn(() =>
+      Promise.reject(
+        new Anthropic.RateLimitError(429, {}, 'slow down', new Headers({ 'retry-after': '20' })),
+      ),
+    );
+    const client = { beta: { messages: { parse } } } as unknown as Anthropic;
+    const t = start({ AI_EXTRACTION: 'true' }, newDatabase(), client);
+    t.site.home = home(many(6));
+    await t.discover();
+    expect((await t.store.jobs()).filter((j) => j.kind === 'AI')).toHaveLength(6);
+    const postponed = async () =>
+      (await t.store.history(true, 200)).filter((h) => h.errorCode === 'AI_UNAVAILABLE').length;
+    expect(parse).toHaveBeenCalledTimes(1);
+    expect(await postponed()).toBe(1);
+    // Not before the provider allows it, and not a minute later either.
+    expect(await t.service.nextWorkAt('AI')).toBe(FOUR + 21_000);
+    at(FOUR + 21_000);
+    await t.drain();
+    expect(parse).toHaveBeenCalledTimes(2);
   });
 });
 

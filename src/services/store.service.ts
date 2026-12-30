@@ -1,7 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { MAX_STORED_RECORDS, PARSER_VERSION, type Category } from '../config/constants.ts';
+import {
+  BACKLOG_PRIORITY,
+  MAX_STORED_RECORDS,
+  PARSER_VERSION,
+  type Category,
+} from '../config/constants.ts';
 import type { Env } from '../config/env.ts';
 import { todayInIndia } from '../extractors/finalize.ts';
 import { sha256 } from '../extractors/record.ts';
@@ -727,7 +732,13 @@ export class Store {
    * the job becomes visible again by itself, later each time: a document that crashes the process
    * must not use up the request budget.
    */
-  claim(leaseMs: number, aiReady: boolean, mayFetch = true): Promise<Job | undefined> {
+  claim(
+    leaseMs: number,
+    aiReady: boolean,
+    mayFetch = true,
+    /** Sources that are not to be asked for old gaps now. */
+    noBacklog: string[] = [],
+  ): Promise<Job | undefined> {
     return this.#exclusive(async () => {
       const now = Date.now();
       const sent = [...(await this.#sent(now))];
@@ -736,7 +747,8 @@ export class Store {
       const job = await this.#get<Job>(
         `SELECT ${JOB} FROM jobs WHERE not_before <= $1 AND (
            (kind = 'AI' AND $2) OR (kind <> 'AI' AND $3 AND NOT (source_id = ANY($4)) AND (
-             reason = ANY($5) OR NOT (source_id = ANY($6)))))
+             reason = ANY($5) OR NOT (source_id = ANY($6)))
+             AND (priority < $7 OR NOT (source_id = ANY($8)))))
          ORDER BY priority::bigint * ${AGING_MS} + enqueued_at, key COLLATE "C" LIMIT 1`,
         now,
         aiReady,
@@ -744,6 +756,8 @@ export class Store {
         usedUp(true),
         URGENT_REASONS,
         usedUp(false),
+        BACKLOG_PRIORITY,
+        noBacklog,
       );
       if (!job) return undefined;
       const hiddenFor = Math.min(leaseMs * 4 ** Math.min(job.attempts, 9), DAY_MS);

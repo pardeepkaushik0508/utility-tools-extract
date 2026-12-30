@@ -49,6 +49,8 @@ export const DEADLINE_WINDOW_DAYS = 3;
  * and gaps in records known for longer. A level is a day of waiting, so news always goes first.
  */
 export const BACKLOG_PRIORITY = 100;
+/** Before everything: a listing shows what is new, and which known pages changed and which did not. */
+export const LISTING_PRIORITY = 0;
 /** 1 is most urgent, and kept for close deadlines, whatever the category. */
 export const CATEGORY_PRIORITY: Readonly<Record<Category, number>> = {
   results: 2,
